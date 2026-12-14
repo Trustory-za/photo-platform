@@ -50,7 +50,7 @@ _PUBLIC_AUDIT_ACTIONS = (
 
 # Fixed column whitelist for free-text search (never user supplied).
 _SEARCH_COLUMNS = (
-    "caption", "people", "team", "headline", "location", "department", "keywords",
+    "caption", "team", "headline", "location", "department", "keywords",
 )
 
 _SCHEMA = """
@@ -386,8 +386,13 @@ def search(tenant: str, q: str | None = None, team: str | None = None,
     terms = (q or "").strip()[:200].split()[:8]
     for term in terms:
         clause = " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for col in _SEARCH_COLUMNS)
+        # people is a JSON list: match its elements, not the JSON punctuation.
+        clause += (
+            " OR EXISTS (SELECT 1 FROM json_each(photos.people) "
+            "WHERE json_each.value LIKE ? ESCAPE '\\')"
+        )
         where.append(f"({clause})")
-        params.extend([_like(term)] * len(_SEARCH_COLUMNS))
+        params.extend([_like(term)] * (len(_SEARCH_COLUMNS) + 1))
     if team:
         where.append("team = ? COLLATE NOCASE")
         params.append(team.strip())
@@ -411,11 +416,19 @@ def search(tenant: str, q: str | None = None, team: str | None = None,
     return [_public_photo(tenant, r, operator) for r in rows]
 
 
+_ID_RE = re.compile(r"^[0-9]{1,18}$")
+
+
 def _coerce_id(photo_id) -> int | None:
-    try:
-        return int(photo_id)
-    except (TypeError, ValueError):
+    """Strict photo id parsing: plain ASCII digits only (no signs, spaces,
+    underscores, unicode digits) and within SQLite's integer range."""
+    if isinstance(photo_id, bool):
         return None
+    if isinstance(photo_id, int):
+        return photo_id if 0 < photo_id < 2**62 else None
+    if isinstance(photo_id, str) and _ID_RE.match(photo_id):
+        return int(photo_id)
+    return None
 
 
 def get_photo(tenant: str, photo_id, operator: bool = False, *, data_dir=None) -> dict | None:
