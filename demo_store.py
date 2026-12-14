@@ -230,6 +230,46 @@ def _connect(tenant: str, data_dir=None, *, write: bool = False) -> sqlite3.Conn
     return con
 
 
+# ── Readiness ────────────────────────────────────────────────────────
+
+_REQUIRED_COLUMNS = {
+    "photos": frozenset({
+        "id", "content_sha256", "original_path", "preview_path", "headline",
+        "event_date", "location", "caption", "photographer", "keywords", "people",
+        "team", "department", "rights_holder", "usage_terms", "release_status",
+        "publication_state", "do_not_publish", "created_at",
+    }),
+    "audit_events": frozenset({"id", "photo_id", "action", "actor_role", "at", "note"}),
+}
+
+
+def check_ready(data_dir=None) -> None:
+    """Raise DemoConfigError unless every tenant is servable. Read-only: never
+    creates or writes anything. Messages name the tenant slug but never a path,
+    so they are safe to log."""
+    data_root(data_dir)
+    for tenant in demo_tenants.list_tenants():
+        slug = tenant.slug
+        if not _tenant_dir(slug, data_dir).is_dir():
+            raise DemoConfigError(f"{slug}: tenant directory missing")
+        if not tenant_media_dir(slug, data_dir).is_dir():
+            raise DemoConfigError(f"{slug}: media directory missing")
+        if not _db_path(slug, data_dir).is_file():
+            raise DemoConfigError(f"{slug}: database missing")
+        try:
+            with closing(_connect(slug, data_dir)) as con:
+                for table, required in _REQUIRED_COLUMNS.items():
+                    have = {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
+                    if not have:
+                        raise DemoConfigError(f"{slug}: table {table} missing")
+                    absent = required - have
+                    if absent:
+                        raise DemoConfigError(
+                            f"{slug}: table {table} lacks columns {sorted(absent)}")
+        except sqlite3.Error as exc:
+            raise DemoConfigError(f"{slug}: database unreadable ({type(exc).__name__})") from None
+
+
 # ── Visibility (single source of truth) ──────────────────────────────
 
 def _vis(operator: bool) -> str:

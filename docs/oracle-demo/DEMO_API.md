@@ -26,7 +26,8 @@ Non-operators see a photo only if `publication_state = 'published' AND do_not_pu
 ## Public routes (GET)
 | Route | Response |
 |---|---|
-| `/health` | `{"status":"ok"}` |
+| `/health` | `{"status":"ok"}` — liveness only; touches no data and says nothing about the databases |
+| `/ready` | Readiness. For each of the three tenants: tenant dir, `media/` dir and `demo.db` exist, pass the symlink/root guards, open read-only, and have `photos` and `audit_events` with every required column (incl. `publication_state`, `do_not_publish`). `200 {"status":"ready"}` or `503 {"status":"unavailable"}`; `Cache-Control: no-store`. The body never contains counts, data or paths; the reason (tenant slug + what is missing, no paths) is logged server-side only. Read-only: creates and writes nothing. |
 | `/demo/tenants` | `{"tenants":[{slug,name,segment,tagline,accent,enabled_fields}]}` |
 | `/demo/{tenant}/home` | `{tenant, profile, stats:{events,photos}, photographers:[string], events:[Event]}` (`photographers` = distinct photographers of visible photos) |
 | `/demo/{tenant}/events` | `{tenant, events:[Event]}` |

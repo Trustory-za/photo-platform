@@ -12,6 +12,7 @@ Run locally only:
 from __future__ import annotations
 
 import hmac
+import logging
 import os
 from contextlib import asynccontextmanager
 from typing import Literal
@@ -23,6 +24,8 @@ from pydantic import BaseModel
 
 import demo_store
 import demo_tenants
+
+log = logging.getLogger("demo_app")
 
 NOT_FOUND = "Not found"
 OPERATOR_ROLE = "Operator"
@@ -114,6 +117,21 @@ def operator_dep(tenant: str = Depends(tenant_dep),
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready():
+    """Readiness: every tenant DB is present, safe, readable and has the
+    required schema. The body never carries counts, data or paths; the reason
+    is logged server-side only."""
+    try:
+        demo_store.check_ready()
+    except Exception as exc:  # noqa: BLE001 - any failure means "not ready"
+        log.warning("demo backend not ready: %s", exc if isinstance(exc, demo_store.DemoConfigError)
+                    else type(exc).__name__)
+        return JSONResponse({"status": "unavailable"}, status_code=503,
+                            headers={"Cache-Control": "no-store"})
+    return JSONResponse({"status": "ready"}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/demo/tenants")
