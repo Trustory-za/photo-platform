@@ -2,7 +2,7 @@
 
 Status: **PROPOSAL ONLY. NOTHING HAS BEEN CREATED OR EXECUTED.** Every step needs Charlé's separate approval (§15).
 Date: 2026-12-14 · Home region (screenshot-verified by Charlé): South Africa Central (Johannesburg) `af-johannesburg-1` · Compartment `photography-demos` (tenancy `charlelombard`) · Account: non-upgraded Free Tier.
-Code candidate: backend `feature/oracle-demo-experiences` @ `7712c4fbf244daf3d006b5289fdeb63821ba2c5b (last code commit; a docs-only manifest commit follows it on the branch)`; frontend `feature/oracle-demo-experiences` @ `07d43d89514f8223c734fb065e949c9d9fa01e90` (pinned after remediation; not merged to `dev`/`main`). Revision 1 SHAs (superseded, blocked): backend `6d4aca8acbbf4f7263b81a48bcd1a9b27b26133c`, frontend `22823831631ebac63e41f5b919ef24013b2932ed`.
+Code candidate: backend `feature/oracle-demo-experiences` @ `b603ea6a174660ccf78141fb7316dcc9c0bfa9ad` (last code commit; later commits are docs-only); frontend `feature/oracle-demo-experiences` @ `0fb14e4b6c2c196e8781e53dc74fab3001c6f099` (pinned after remediation; not merged to `dev`/`main`). Revision-2 SHAs superseded by the dependency gate: backend `bafc3066c887685bdc57d85f3988b4aeaaeba4d0`, frontend `07d43d89514f8223c734fb065e949c9d9fa01e90`. Revision 1 SHAs (superseded, blocked): backend `6d4aca8acbbf4f7263b81a48bcd1a9b27b26133c`, frontend `22823831631ebac63e41f5b919ef24013b2932ed`.
 
 Legend: **[VERIFY]** = must be re-checked on live Oracle screens (Limits, Quotas and Usage; final creation screen) before use. I have no live Oracle access. Official sources to check against:
 - https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm
@@ -32,7 +32,7 @@ Eligibility rule: create a resource only if the final Console screen shows the A
 
 ## 2. Software and ARM64
 - Python 3.11+ venv from `requirements.txt`; aarch64 wheel evidence in `docs/oracle-demo/ARM64_DEPENDENCY_REVIEW.md` (items marked UNVERIFIED stay unverified). `pyftpdlib` (source-only) and `watchdog` are not used by the demo app.
-- Node.js 22 LTS aarch64; Next.js 16.2.7 (lockfile includes `@next/swc-linux-arm64-gnu`). `npm ci` + `next build` on the VM, or build off-VM and ship artefacts (decision for review). `next build` needs outbound HTTPS to npm and Google Fonts.
+- Node.js 22 LTS aarch64; Next.js 16.5.1 with `eslint-config-next` 16.5.1 (dependency security gate; lockfile includes linux-arm64 SWC and sharp binaries — see frontend `docs/oracle-demo/DEPENDENCY_SECURITY_GATE.md`); Pillow 13.0.0 (cp311/cp312 aarch64 wheel evidence in `ARM64_DEPENDENCY_REVIEW.md`). `npm ci` + `next build` on the VM, or build off-VM and ship artefacts (decision for review). `next build` needs outbound HTTPS to npm and Google Fonts.
 - Fonts: install a TTF package (DejaVu) and confirm the watermark font lookup finds it (else a tested but weaker default font is used).
 - Reverse proxy: Caddy; TLS issued **only after** a hostname is approved. No DNS is performed by this plan.
 - **ARM64 execution remains UNPROVEN** until the acceptance tests in §11 pass on the VM. All current test evidence is x86_64.
