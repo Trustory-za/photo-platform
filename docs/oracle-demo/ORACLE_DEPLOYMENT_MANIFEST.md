@@ -2,7 +2,7 @@
 
 Status: **PROPOSAL ONLY. NOTHING HAS BEEN CREATED OR EXECUTED.** Every step below needs Charlé's separate approval (see §15).
 Date: 2026-12-14 · Region `af-johannesburg-1` · Compartment `photography-demos` (tenancy `charlelombard`) · Account: non-upgraded Free Tier.
-Code candidate: backend `feature/oracle-demo-experiences` @ `BACKEND_SHA`, frontend `feature/oracle-demo-experiences` @ `FRONTEND_SHA` (filled in at release).
+Code candidate: backend `feature/oracle-demo-experiences` (HEAD = the commit containing this file's parent; see handoff report for exact SHA), frontend `feature/oracle-demo-experiences` @ `22823831631ebac63e41f5b919ef24013b2932ed`. Backend 181 tests, frontend 55 tests pass on x86_64 only; ARM64 execution is unproven until VM tests (§11).
 
 Legend: **[VERIFY]** = figure taken from Oracle's published Always Free documentation as I know it; it MUST be re-checked against the live console/limits page by Hermes/Charlé before use. I have no live Oracle access and have not verified any of these on screen.
 
@@ -35,8 +35,8 @@ Host firewall (`firewalld`/`ufw`) mirrors the above. OS image's default iptables
 
 ## 4. Process supervision and health
 Two systemd units (user `demo`, no sudo, `NoNewPrivileges`, `ProtectSystem=strict`, `ReadWritePaths=/srv/demo/data`, `PrivateTmp`, `MemoryMax`):
-- `sportlens-demo-api.service`: `uvicorn demo_app:app --host 127.0.0.1 --port 8110`, `EnvironmentFile=/etc/sportlens-demo/api.env` (root:demo 0640; holds `DEMO_DATA_DIR=/srv/demo/data`, `DEMO_CORS_ORIGINS`, optional `DEMO_OPERATOR_KEY` — **generated on the VM, never in Git/chat**).
-- `sportlens-demo-web.service`: `next start -H 127.0.0.1 -p 3110`, env `DEMO_API_URL=http://127.0.0.1:8110`, `NEXT_PUBLIC_DEMO_API_URL=<approved public path>`.
+- `sportlens-demo-api.service`: `uvicorn demo_app:app --host 127.0.0.1 --port 8110`, `EnvironmentFile=/etc/sportlens-demo/api.env` (root:demo 0640; holds `DEMO_DATA_DIR=/srv/demo/data`, `DEMO_CORS_ORIGINS` (never `*`; app refuses it), optional `DEMO_OPERATOR_KEY` — **generated on the VM, never in Git/chat**).
+- `sportlens-demo-web.service`: `next start -H 127.0.0.1 -p 3110`, env `DEMO_API_URL=http://127.0.0.1:8110`, `NEXT_PUBLIC_DEMO_API_URL=<https URL, REQUIRED at build time; production guard fails without it>` (inlined at `next build`, so build after the public path/hostname is approved; for tunnel-only testing use `DEMO_ALLOW_LOCAL=1`). Demo data dir is relocatable (basename-only paths), or simply re-seed.
 - Caddy service. `Restart=on-failure`.
 Health: `GET /health` (API; returns no data), landing routes return 200; cron/systemd timer curl check every 5 min writing to journal; failed-check alert = journal + manual review (no paid monitoring).
 Seed on first deploy: `python scripts/seed_demo.py --data-dir /srv/demo/data` (synthetic, idempotent). **No production DB, uploads, Paystack, FTP or `.env` from the VPS is ever copied.**
