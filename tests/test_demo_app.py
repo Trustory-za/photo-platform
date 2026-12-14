@@ -4,6 +4,8 @@ tmp_path; the production database and uploads are never touched."""
 import json
 import os
 import re
+import shutil
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -39,6 +41,42 @@ def data_dir(tmp_path_factory):
     d = tmp_path_factory.mktemp("appdata") / "demo_data"
     seed_demo.seed_all(d)
     return d
+
+
+def _add_school_only_photos(root, ids=(5001, 5002)):
+    """Give school-sportlens published photos whose ids exist in NO other tenant
+    (seeded tenants all start at id 1 and have similar counts, so ranges overlap)."""
+    media = root / SCHOOL / "media"
+    src = next(media.rglob("preview_*.jpg"))
+    with sqlite3.connect(root / SCHOOL / "demo.db") as con:
+        for n, pid in enumerate(ids):
+            name = f"preview_extra_{pid}.jpg"
+            shutil.copy(src, media / name)
+            con.execute(
+                "INSERT INTO photos (id, content_sha256, original_path, preview_path, headline, "
+                "caption, publication_state, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (pid, f"{pid:064x}", f"original_extra_{pid}.jpg", name, "Extra Event",
+                 "School only extra", "published", "2026-01-01T00:00:00+00:00"),
+            )
+    con.close()
+    return list(ids)
+
+
+@pytest.fixture(scope="module")
+def skew_dir(data_dir, tmp_path_factory):
+    """Copy of the seeded data where some school ids exist ONLY in school."""
+    d = tmp_path_factory.mktemp("skew") / "demo_data"
+    shutil.copytree(data_dir, d)
+    _add_school_only_photos(d)
+    return d
+
+
+@pytest.fixture
+def skew_client(skew_dir, monkeypatch):
+    monkeypatch.setenv("DEMO_DATA_DIR", str(skew_dir))
+    monkeypatch.setenv("DEMO_OPERATOR_KEY", KEY)
+    with TestClient(demo_app.app) as c:
+        yield c
 
 
 @pytest.fixture
@@ -87,22 +125,20 @@ def test_event_slug_of_other_tenant_404(client):
 
 
 # (c) + (d)
-def test_cross_tenant_photo_and_preview_404_identical(client):
-    pid = client.get(f"/demo/{SCHOOL}/search", params={"q": "athletics"}).json()["results"][0]["id"]
-    # Make the id valid only in school: use an id that does not exist in gov at all.
-    big = 987654
-    for suffix in ("", "/preview", "/history"):
-        other = client.get(f"/demo/{PRO}/photos/{big}{suffix}")
-        assert other.status_code == 404
-    gov_ids = {p["id"] for p in client.get(f"/demo/{GOV}/search").json()["results"]}
-    only_school = next(i for i in range(1, 40) if i not in gov_ids and client.get(f"/demo/{SCHOOL}/photos/{i}").status_code == 200)
-    missing = client.get(f"/demo/{GOV}/photos/{big}")
-    crossed = client.get(f"/demo/{GOV}/photos/{only_school}")
-    assert crossed.status_code == missing.status_code == 404
-    assert crossed.content == missing.content
-    assert client.get(f"/demo/{GOV}/photos/{only_school}/preview").status_code == 404
-    assert client.get(f"/demo/{GOV}/photos/{only_school}/history").status_code == 404
-    assert pid  # silence unused
+def test_cross_tenant_photo_and_preview_404_identical(skew_client):
+    c = skew_client
+    ids = {p["id"] for t in (PRO, GOV) for p in c.get(f"/demo/{t}/search").json()["results"]}
+    only_school = 5001
+    assert only_school not in ids
+    assert c.get(f"/demo/{SCHOOL}/photos/{only_school}").status_code == 200
+    assert c.get(f"/demo/{SCHOOL}/photos/{only_school}/preview").status_code == 200
+    missing = c.get(f"/demo/{GOV}/photos/987654")
+    for t in (PRO, GOV):
+        crossed = c.get(f"/demo/{t}/photos/{only_school}")
+        assert crossed.status_code == missing.status_code == 404
+        assert crossed.content == missing.content
+        assert c.get(f"/demo/{t}/photos/{only_school}/preview").status_code == 404
+        assert c.get(f"/demo/{t}/photos/{only_school}/history").status_code == 404
 
 
 # (e)
@@ -190,6 +226,7 @@ def test_no_commerce_or_original_routes():
 
 # (j)
 def test_import_isolation_subprocess():
+    before = [_stat(p) for p in PROD_DBS]
     code = (
         "import sys, demo_app\n"
         "bad = [m for m in ('database','api','requests','ftp_server','watcher') if m in sys.modules]\n"
@@ -200,7 +237,8 @@ def test_import_isolation_subprocess():
                          capture_output=True, text=True, env=env, cwd="/tmp", timeout=60)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == ""
-    assert not (REPO / "photos.db").exists() or True
+    # importing demo_app must not create or modify any production database
+    assert [_stat(p) for p in PROD_DBS] == before
 
 
 # (k)
@@ -225,15 +263,20 @@ def test_operator_disabled_and_auth(client, monkeypatch):
     assert client.get("/demo/nope/operator/photos", headers=H).status_code == 404
 
 
-def test_operator_never_crosses_tenants(op):
-    school_only = _private(op, SCHOOL)["id"]
-    gov_ids = {p["id"] for p in op.get(f"/demo/{GOV}/operator/photos", headers=H).json()["photos"]}
-    pro_ids = {p["id"] for p in op.get(f"/demo/{PRO}/operator/photos", headers=H).json()["photos"]}
-    pid = max(set(range(1, 40)) - gov_ids - pro_ids | {987654})
-    assert op.get(f"/demo/{GOV}/operator/photos/{pid}/preview", headers=H).status_code == 404
-    assert op.post(f"/demo/{GOV}/operator/photos/{pid}/state", headers=H,
-                   json={"publication_state": "published", "do_not_publish": False}).status_code == 404
-    assert school_only
+def test_operator_never_crosses_tenants(skew_client):
+    c = skew_client
+    pid = 5002  # exists ONLY in school-sportlens
+    assert c.get(f"/demo/{SCHOOL}/operator/photos/{pid}/preview", headers=H).status_code == 200
+    for t in (PRO, GOV):
+        listed = {p["id"] for p in c.get(f"/demo/{t}/operator/photos", headers=H).json()["photos"]}
+        assert pid not in listed
+        assert c.get(f"/demo/{t}/operator/photos/{pid}/preview", headers=H).status_code == 404
+        r = c.post(f"/demo/{t}/operator/photos/{pid}/state", headers=H,
+                   json={"publication_state": "private", "do_not_publish": True})
+        assert r.status_code == 404
+    # the failed cross-tenant writes changed nothing in school
+    row = c.get(f"/demo/{SCHOOL}/photos/{pid}")
+    assert row.status_code == 200 and row.json()["publication_state"] == "published"
 
 
 def test_operator_state_writes_audit(op):
@@ -277,7 +320,8 @@ def test_preview_headers_and_cors(client):
     r = client.get(f"/demo/{PRO}/photos/{pid}/preview")
     assert r.status_code == 200
     assert r.headers["content-type"] == "image/jpeg"
-    assert r.headers["cache-control"] == "private, max-age=300"
+    assert r.headers["cache-control"] == "no-cache"
+    assert r.headers.get("etag") and r.headers.get("last-modified")
     assert r.headers["x-robots-tag"] == "noindex, nofollow"
     assert r.content[:2] == b"\xff\xd8"
     ok = client.get("/health", headers={"Origin": "http://localhost:3000"})

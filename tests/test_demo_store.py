@@ -33,6 +33,14 @@ def fake_result(tmp_path, n, tenant="pro-sportlens", headline="Alpha Cup Final",
     }
 
 
+def raw_value(root, column, pid, tenant="pro-sportlens"):
+    con = sqlite3.connect(root / tenant / "demo.db")
+    try:
+        return con.execute(f"SELECT {column} FROM photos WHERE id=?", (pid,)).fetchone()[0]
+    finally:
+        con.close()
+
+
 @pytest.fixture
 def root(tmp_path, monkeypatch):
     r = tmp_path / "demo_data"
@@ -81,10 +89,12 @@ def test_ingest_parses_prefixes_and_dedups(root, tmp_path):
     p = demo_store.get_photo("pro-sportlens", pid, operator=True)
     assert p["people"] == ["Ayanda Test"]
     assert p["team"] == "Blue Bulls (Demo)"
-    assert p["department"] == "Works"
+    assert p["department"] is None  # department is not enabled for pro-sportlens
+    assert raw_value(root, "department", pid) == "Works"
     assert p["rights_holder"] == "Demo Rights"
     assert p["usage_terms"] == "Editorial"
-    assert p["release_status"] == "Cleared"
+    assert p["release_status"] is None  # not enabled for pro-sportlens
+    assert raw_value(root, "release_status", pid) == "Cleared"
     assert p["keywords"] == ["rugby"]
     assert p["event_date"] == "2026-03-01"
     assert p["publication_state"] == "private"

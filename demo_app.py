@@ -32,6 +32,7 @@ OPERATOR_ROLE = "Operator"
 async def lifespan(_app: FastAPI):
     # Refuses to start without a safe DEMO_DATA_DIR (raises DemoConfigError).
     demo_store.data_root()
+    _cors_origins()  # re-check the environment at startup (refuses '*')
     for tenant in demo_tenants.list_tenants():
         demo_store.init_tenant(tenant.slug)
     yield
@@ -48,8 +49,13 @@ app = FastAPI(
 
 
 def _cors_origins() -> list[str]:
+    """Allowed browser origins. A wildcard is refused outright: the operator
+    surface must never be reachable from arbitrary web origins."""
     raw = os.environ.get("DEMO_CORS_ORIGINS", "http://localhost:3000")
-    return [o.strip() for o in raw.split(",") if o.strip()]
+    origins = [o.strip() for o in raw.split(",") if o.strip()]
+    if any("*" in o for o in origins):
+        raise demo_store.DemoConfigError("DEMO_CORS_ORIGINS must not contain '*'")
+    return origins
 
 
 app.add_middleware(
@@ -67,6 +73,8 @@ async def _security_headers(request: Request, call_next):
     response.headers.setdefault("X-Robots-Tag", "noindex, nofollow")
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
+    # JSON (incl. errors) is never cached; previews set their own no-cache.
+    response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 
@@ -119,6 +127,7 @@ def home(tenant: str = Depends(tenant_dep)):
         "tenant": tenant,
         "profile": demo_tenants.get_tenant(tenant).public_profile(),
         "stats": demo_store.stats(tenant),
+        "photographers": demo_store.list_photographers(tenant),
         "events": demo_store.list_events(tenant),
     }
 
@@ -144,9 +153,12 @@ def search(
     event: str | None = Query(default=None, max_length=200),
     date_from: str | None = Query(default=None, max_length=10),
     date_to: str | None = Query(default=None, max_length=10),
+    photographer: str | None = Query(default=None, max_length=100),
 ):
     try:
-        results = demo_store.search(tenant, q, team, event, date_from, date_to, operator=False)
+        results = demo_store.search(
+            tenant, q, team, event, date_from, date_to, photographer, operator=False
+        )
     except ValueError:
         raise HTTPException(status_code=422, detail="Dates must be YYYY-MM-DD")
     return {"tenant": tenant, "count": len(results), "results": results}
@@ -169,7 +181,7 @@ def photo_preview(photo_id: str, tenant: str = Depends(tenant_dep)):
         path,
         media_type="image/jpeg",
         headers={
-            "Cache-Control": "private, max-age=300",
+            "Cache-Control": "no-cache",  # revalidate every time (ETag/Last-Modified)
             "X-Robots-Tag": "noindex, nofollow",
         },
     )

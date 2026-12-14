@@ -18,10 +18,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 import demo_tenants
 from event_slugs import build_event_slug_map
@@ -31,7 +33,7 @@ _FORBIDDEN_DB_NAMES = ("photos.db", "photo_platform.db")
 
 PUBLICATION_STATES = ("private", "published")
 _SEARCH_LIMIT = 200
-_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_ISO_DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 # Keyword prefixes understood by ingest.
 _PREFIXES = {
@@ -53,14 +55,21 @@ _SEARCH_COLUMNS = (
     "caption", "team", "headline", "location", "department", "keywords",
 )
 
+# Metadata fields a tenant may switch on or off via demo_tenants.enabled_fields.
+# A field that is not enabled for a tenant is neither returned nor searchable.
+_GOVERNED_FIELDS = (
+    "people", "team", "department", "rights_holder", "usage_terms",
+    "release_status", "location",
+)
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS photos (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     content_sha256 TEXT NOT NULL UNIQUE,
-    original_path TEXT NOT NULL,
-    preview_path TEXT NOT NULL,
+    original_path TEXT NOT NULL,  -- basename only
+    preview_path TEXT NOT NULL,   -- basename only, inside <tenant>/media/
     headline TEXT NOT NULL,
-    event_slug TEXT NOT NULL DEFAULT '',
+    event_slug TEXT NOT NULL DEFAULT '',  -- legacy/unused: slugs are computed at read time
     event_date TEXT,
     location TEXT,
     caption TEXT,
@@ -133,9 +142,23 @@ def init_tenant(tenant: str, data_dir=None) -> Path:
     return db_path
 
 
-def _connect(tenant: str, data_dir=None) -> sqlite3.Connection:
-    db_path = init_tenant(tenant, data_dir)
-    con = sqlite3.connect(db_path)
+def _db_path(tenant: str, data_dir=None) -> Path:
+    return _tenant_dir(tenant, data_dir) / "demo.db"
+
+
+def _connect(tenant: str, data_dir=None, *, write: bool = False) -> sqlite3.Connection:
+    """Open an existing tenant DB. Never creates directories, files or schema.
+
+    Reads use SQLite URI ``mode=ro``; ``write=True`` is for state changes only.
+    A missing DB raises DemoConfigError (run init_tenant / the seeder first).
+    """
+    db_path = _db_path(tenant, data_dir)
+    if not db_path.is_file():
+        raise DemoConfigError("tenant database is not initialised")
+    if write:
+        con = sqlite3.connect(db_path)
+    else:
+        con = sqlite3.connect(f"file:{quote(str(db_path))}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     return con
@@ -150,6 +173,33 @@ def _vis(operator: bool) -> str:
     return "(publication_state = 'published' AND do_not_publish = 0)"
 
 
+# ── Media file names ─────────────────────────────────────────────────
+# The DB stores BASENAMES only; the directory is rebuilt at read time so a data
+# directory can be copied or moved without rewriting rows.
+
+def _safe_name(name) -> str | None:
+    """Return ``name`` if it is a plain single path component, else None."""
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        return None
+    if "\x00" in name or "/" in name or "\\" in name or ".." in name:
+        return None
+    if Path(name).name != name:
+        return None
+    return name
+
+
+def _enabled(tenant: str) -> frozenset[str]:
+    return frozenset(demo_tenants.require_tenant(tenant).enabled_fields)
+
+
+def _slug_map(con: sqlite3.Connection, operator: bool) -> dict[str, str]:
+    """headline -> slug, computed ONLY from headlines visible to the caller so
+    hidden events can never influence a public slug."""
+    headlines = [r[0] for r in con.execute(
+        f"SELECT DISTINCT headline FROM photos WHERE {_vis(operator)}")]
+    return build_event_slug_map(headlines)
+
+
 # ── Serialisation ────────────────────────────────────────────────────
 
 def _now() -> str:
@@ -160,21 +210,27 @@ def _split_keywords(text: str) -> list[str]:
     return [k.strip() for k in (text or "").split(",") if k.strip()]
 
 
-def _public_photo(tenant: str, row: sqlite3.Row, operator: bool = False) -> dict:
+def _public_photo(tenant: str, row: sqlite3.Row, slugs: dict[str, str],
+                  operator: bool = False) -> dict:
+    on = _enabled(tenant)
+
+    def gov(field, value, empty=None):
+        return value if field in on else empty
+
     out = {
         "id": row["id"],
         "tenant": tenant,
         "caption": row["caption"],
         "event_headline": row["headline"],
-        "event_slug": row["event_slug"],
+        "event_slug": slugs.get(row["headline"], ""),
         "event_date": row["event_date"],
-        "location": row["location"],
-        "people": json.loads(row["people"] or "[]"),
-        "team": row["team"],
-        "department": row["department"],
-        "rights_holder": row["rights_holder"],
-        "usage_terms": row["usage_terms"],
-        "release_status": row["release_status"],
+        "location": gov("location", row["location"]),
+        "people": gov("people", json.loads(row["people"] or "[]"), []),
+        "team": gov("team", row["team"]),
+        "department": gov("department", row["department"]),
+        "rights_holder": gov("rights_holder", row["rights_holder"]),
+        "usage_terms": gov("usage_terms", row["usage_terms"]),
+        "release_status": gov("release_status", row["release_status"]),
         "photographer": row["photographer"],
         "keywords": _split_keywords(row["keywords"]),
         "publication_state": row["publication_state"],
@@ -231,13 +287,6 @@ def _iso_date(raw: str | None) -> str | None:
     return iso
 
 
-def _reslug(con: sqlite3.Connection) -> None:
-    headlines = [r[0] for r in con.execute("SELECT DISTINCT headline FROM photos")]
-    slug_map = build_event_slug_map(headlines)
-    for headline, slug in slug_map.items():
-        con.execute("UPDATE photos SET event_slug = ? WHERE headline = ?", (slug, headline))
-
-
 def _add_audit(con, photo_id, action, actor_role, note=None) -> None:
     con.execute(
         "INSERT INTO audit_events (photo_id, action, actor_role, at, note) VALUES (?,?,?,?,?)",
@@ -276,12 +325,25 @@ def ingest_from_pipeline_result(tenant: str, result: dict, *, data_dir=None,
 
     headline = (result.get("headline") or _first(iptc.get("headline")) or "Unknown Event").strip()
 
-    with closing(_connect(tenant, data_dir)) as con:
+    init_tenant(tenant, data_dir)  # ingest is an offline write path
+    media = tenant_media_dir(tenant, data_dir)
+    # The pipeline's absolute (and possibly nested) paths are reduced to
+    # basenames; the preview is placed directly in the tenant media dir so a
+    # basename is all that is needed to find it again.
+    src_preview = Path(str(result["preview_path"]))
+    preview_name = _safe_name(src_preview.name)
+    original_name = _safe_name(Path(str(result["original_path"])).name)
+    if preview_name is None or original_name is None:
+        raise ValueError("pipeline result has an unsafe file name")
+    with closing(_connect(tenant, data_dir, write=True)) as con:
         existing = con.execute(
             "SELECT id FROM photos WHERE content_sha256 = ?", (result["content_sha256"],)
         ).fetchone()
         if existing:
             return existing["id"]
+        dest = media / preview_name
+        if not dest.exists() and src_preview.is_file():
+            shutil.move(str(src_preview), str(dest))
         with con:
             cur = con.execute(
                 """INSERT INTO photos (content_sha256, original_path, preview_path, headline,
@@ -290,8 +352,8 @@ def ingest_from_pipeline_result(tenant: str, result: dict, *, data_dir=None,
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     result["content_sha256"],
-                    str(result["original_path"]),
-                    str(result["preview_path"]),
+                    original_name,
+                    preview_name,
                     headline,
                     _iso_date(result.get("date_created")),
                     _read_city(result),
@@ -308,65 +370,77 @@ def ingest_from_pipeline_result(tenant: str, result: dict, *, data_dir=None,
                 ),
             )
             photo_id = cur.lastrowid
-            _reslug(con)
             _add_audit(con, photo_id, "ingested", actor_role)
         return photo_id
 
 
 # ── Reads ────────────────────────────────────────────────────────────
 
-def _event_summary(row: sqlite3.Row) -> dict:
+def _event_summary(tenant: str, row: sqlite3.Row, slugs: dict[str, str]) -> dict:
     return {
-        "slug": row["event_slug"],
+        "slug": slugs.get(row["headline"], ""),
         "headline": row["headline"],
         "date": row["event_date"],
-        "location": row["location"],
+        "location": row["location"] if "location" in _enabled(tenant) else None,
         "photo_count": row["n"],
         "cover_photo_id": row["cover_id"],
+        "cover_preview_url": f"/demo/{tenant}/photos/{row['cover_id']}/preview",
     }
 
 
+# Counts and covers come from the visible rows only (same _vis condition).
 _EVENT_SELECT = """
-    SELECT event_slug, headline, MIN(event_date) AS event_date, MIN(location) AS location,
+    SELECT headline, MIN(event_date) AS event_date, MIN(location) AS location,
            COUNT(*) AS n, MIN(id) AS cover_id
     FROM photos WHERE {vis} {extra}
-    GROUP BY event_slug, headline
+    GROUP BY headline
     ORDER BY MIN(event_date) DESC, headline
 """
 
 
 def list_events(tenant: str, operator: bool = False, *, data_dir=None) -> list[dict]:
     with closing(_connect(tenant, data_dir)) as con:
+        slugs = _slug_map(con, operator)
         rows = con.execute(_EVENT_SELECT.format(vis=_vis(operator), extra="")).fetchall()
-    out = []
-    for r in rows:
-        ev = _event_summary(r)
-        ev["cover_preview_url"] = f"/demo/{tenant}/photos/{ev['cover_photo_id']}/preview"
-        out.append(ev)
-    return out
+    return [_event_summary(tenant, r, slugs) for r in rows]
 
 
 def stats(tenant: str, operator: bool = False, *, data_dir=None) -> dict:
     with closing(_connect(tenant, data_dir)) as con:
         row = con.execute(
-            f"SELECT COUNT(*) AS photos, COUNT(DISTINCT event_slug) AS events FROM photos WHERE {_vis(operator)}"
+            f"SELECT COUNT(*) AS photos, COUNT(DISTINCT headline) AS events FROM photos WHERE {_vis(operator)}"
         ).fetchone()
     return {"events": row["events"], "photos": row["photos"]}
 
 
+def list_photographers(tenant: str, operator: bool = False, *, data_dir=None) -> list[str]:
+    """Distinct photographer names across photos visible to the caller."""
+    with closing(_connect(tenant, data_dir)) as con:
+        rows = con.execute(
+            f"SELECT DISTINCT photographer FROM photos WHERE {_vis(operator)} "
+            "AND photographer IS NOT NULL AND photographer != '' ORDER BY photographer"
+        ).fetchall()
+    return [r[0] for r in rows]
+
+
 def get_event(tenant: str, slug: str, operator: bool = False, *, data_dir=None) -> dict | None:
     with closing(_connect(tenant, data_dir)) as con:
+        slugs = _slug_map(con, operator)
+        headline = next((h for h, s in slugs.items() if s == slug), None)
+        if headline is None:
+            return None
         ev = con.execute(
-            _EVENT_SELECT.format(vis=_vis(operator), extra="AND event_slug = ?"), (slug,)
+            _EVENT_SELECT.format(vis=_vis(operator), extra="AND headline = ?"), (headline,)
         ).fetchone()
         if ev is None:
             return None
         rows = con.execute(
-            f"SELECT * FROM photos WHERE {_vis(operator)} AND event_slug = ? ORDER BY id", (slug,)
+            f"SELECT * FROM photos WHERE {_vis(operator)} AND headline = ? ORDER BY id", (headline,)
         ).fetchall()
-    event = _event_summary(ev)
-    event["cover_preview_url"] = f"/demo/{tenant}/photos/{event['cover_photo_id']}/preview"
-    return {"event": event, "photos": [_public_photo(tenant, r, operator) for r in rows]}
+    return {
+        "event": _event_summary(tenant, ev, slugs),
+        "photos": [_public_photo(tenant, r, slugs, operator) for r in rows],
+    }
 
 
 def _like(term: str) -> str:
@@ -376,29 +450,35 @@ def _like(term: str) -> str:
 
 def search(tenant: str, q: str | None = None, team: str | None = None,
            event: str | None = None, date_from: str | None = None,
-           date_to: str | None = None, operator: bool = False, *, data_dir=None) -> list[dict]:
+           date_to: str | None = None, photographer: str | None = None,
+           operator: bool = False, *, data_dir=None) -> list[dict]:
     for label, value in (("date_from", date_from), ("date_to", date_to)):
-        if value and not _ISO_DATE_RE.match(value):
+        if value and not _ISO_DATE_RE.fullmatch(value):
             raise ValueError(f"{label} must be YYYY-MM-DD")
 
+    on = _enabled(tenant)
+    columns = [c for c in _SEARCH_COLUMNS if c not in _GOVERNED_FIELDS or c in on]
     where = [_vis(operator)]
     params: list = []
     terms = (q or "").strip()[:200].split()[:8]
     for term in terms:
-        clause = " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for col in _SEARCH_COLUMNS)
+        parts = [f"{col} LIKE ? ESCAPE '\\'" for col in columns]
+        n = len(parts)
         # people is a JSON list: match its elements, not the JSON punctuation.
-        clause += (
-            " OR EXISTS (SELECT 1 FROM json_each(photos.people) "
-            "WHERE json_each.value LIKE ? ESCAPE '\\')"
-        )
-        where.append(f"({clause})")
-        params.extend([_like(term)] * (len(_SEARCH_COLUMNS) + 1))
-    if team:
+        if "people" in on:
+            parts.append(
+                "EXISTS (SELECT 1 FROM json_each(photos.people) "
+                "WHERE json_each.value LIKE ? ESCAPE '\\')"
+            )
+            n += 1
+        where.append("(" + " OR ".join(parts) + ")")
+        params.extend([_like(term)] * n)
+    if team and "team" in on:  # a disabled field is ignored, never searched
         where.append("team = ? COLLATE NOCASE")
         params.append(team.strip())
-    if event:
-        where.append("(event_slug = ? OR headline = ? COLLATE NOCASE)")
-        params.extend([event.strip(), event.strip()])
+    if photographer and photographer.strip():
+        where.append("photographer = ? COLLATE NOCASE")
+        params.append(photographer.strip())
     if date_from:
         where.append("event_date >= ?")
         params.append(date_from)
@@ -406,17 +486,25 @@ def search(tenant: str, q: str | None = None, team: str | None = None,
         where.append("event_date <= ?")
         params.append(date_to)
 
-    sql = (
-        "SELECT * FROM photos WHERE " + " AND ".join(where)
-        + " ORDER BY event_date DESC, id LIMIT ?"
-    )
-    params.append(_SEARCH_LIMIT)
     with closing(_connect(tenant, data_dir)) as con:
-        rows = con.execute(sql, params).fetchall()
-    return [_public_photo(tenant, r, operator) for r in rows]
+        slugs = _slug_map(con, operator)
+        if event and event.strip():
+            ev = event.strip()
+            matched = [h for h, sl in slugs.items() if sl == ev or h.lower() == ev.lower()]
+            if matched:
+                where.append("headline IN (%s)" % ",".join("?" * len(matched)))
+                params.extend(matched)
+            else:
+                where.append("0 = 1")
+        sql = (
+            "SELECT * FROM photos WHERE " + " AND ".join(where)
+            + " ORDER BY event_date DESC, id LIMIT ?"
+        )
+        rows = con.execute(sql, [*params, _SEARCH_LIMIT]).fetchall()
+        return [_public_photo(tenant, r, slugs, operator) for r in rows]
 
 
-_ID_RE = re.compile(r"^[0-9]{1,18}$")
+_ID_RE = re.compile(r"[0-9]{1,18}")
 
 
 def _coerce_id(photo_id) -> int | None:
@@ -426,7 +514,7 @@ def _coerce_id(photo_id) -> int | None:
         return None
     if isinstance(photo_id, int):
         return photo_id if 0 < photo_id < 2**62 else None
-    if isinstance(photo_id, str) and _ID_RE.match(photo_id):
+    if isinstance(photo_id, str) and _ID_RE.fullmatch(photo_id):
         return int(photo_id)
     return None
 
@@ -439,12 +527,18 @@ def get_photo(tenant: str, photo_id, operator: bool = False, *, data_dir=None) -
         row = con.execute(
             f"SELECT * FROM photos WHERE id = ? AND {_vis(operator)}", (pid,)
         ).fetchone()
-    return _public_photo(tenant, row, operator) if row else None
+        if row is None:
+            return None
+        return _public_photo(tenant, row, _slug_map(con, operator), operator)
 
 
 def get_preview_file(tenant: str, photo_id, operator: bool = False, *, data_dir=None) -> Path | None:
     """Path of the watermarked preview, only if visible and inside the tenant
-    media dir. Originals are never returned by any function here."""
+    media dir. Originals are never returned by any function here.
+
+    The DB holds a basename; the directory is rebuilt here (relocatable data).
+    Anything that is not a plain file name, or that resolves (e.g. through a
+    symlink) outside the media dir, is treated as missing."""
     pid = _coerce_id(photo_id)
     if pid is None:
         return None
@@ -455,16 +549,20 @@ def get_preview_file(tenant: str, photo_id, operator: bool = False, *, data_dir=
         ).fetchone()
     if row is None:
         return None
-    path = Path(row["preview_path"]).resolve()
-    if media not in path.parents or not path.is_file():
+    name = _safe_name(row["preview_path"])
+    if name is None:
+        return None
+    path = (media / name).resolve()
+    if path.parent != media or not path.is_file():
         return None
     return path
 
 
 def list_operator_photos(tenant: str, *, data_dir=None) -> list[dict]:
     with closing(_connect(tenant, data_dir)) as con:
+        slugs = _slug_map(con, True)
         rows = con.execute(f"SELECT * FROM photos WHERE {_vis(True)} ORDER BY id").fetchall()
-    return [_public_photo(tenant, r, True) for r in rows]
+        return [_public_photo(tenant, r, slugs, True) for r in rows]
 
 
 # ── Audit / state ────────────────────────────────────────────────────
@@ -504,7 +602,7 @@ def set_state(tenant: str, photo_id, publication_state: str | None,
     if publication_state is not None and publication_state not in PUBLICATION_STATES:
         raise ValueError("invalid publication_state")
     pid = _coerce_id(photo_id)
-    with closing(_connect(tenant, data_dir)) as con:
+    with closing(_connect(tenant, data_dir, write=True)) as con:
         if pid is None:
             return False
         row = con.execute("SELECT * FROM photos WHERE id = ?", (pid,)).fetchone()
@@ -535,7 +633,7 @@ def add_audit_event(tenant: str, photo_id, action: str, actor_role: str,
                     note: str | None = None, *, data_dir=None) -> bool:
     """Append a (synthetic or real) audit event. False if the photo is unknown."""
     pid = _coerce_id(photo_id)
-    with closing(_connect(tenant, data_dir)) as con:
+    with closing(_connect(tenant, data_dir, write=True)) as con:
         if pid is None or con.execute("SELECT 1 FROM photos WHERE id = ?", (pid,)).fetchone() is None:
             return False
         with con:

@@ -45,7 +45,7 @@ REVIEW_ROLE = "Rights officer"
 # Every name below is FICTIONAL. Learners in school-sportlens are fictional.
 SEED: dict[str, dict] = {
     "pro-sportlens": {
-        "photographer": "Sam Sample",
+        "photographer": "Sam Sample",  # default; events may override
         "rights": "Capeview Lions FC (Demo)",
         "usage": "Editorial use; sponsor assets cleared for the 2026 season",
         "events": [
@@ -61,6 +61,7 @@ SEED: dict[str, dict] = {
             },
             {
                 "headline": "Northgate University Varsity Cup Semi-Final",
+                "photographer": "Riley Sketchley",
                 "date": "20260509", "city": "Northgate Demo Oval",
                 "photos": [
                     ("Northgate University winger Lindiwe Exampleton sprints clear down the left touchline.", ["Lindiwe Exampleton"], "Northgate University", ["varsity", "rugby"], "published"),
@@ -94,6 +95,7 @@ SEED: dict[str, dict] = {
             },
             {
                 "headline": "U15A Cricket v Oakdale Demo College",
+                "photographer": "Jordan Mockley",
                 "date": "20260221", "city": "Fernbrook Demo Oval",
                 "photos": [
                     ("Ruan Greywood plays a cover drive during the second innings.", ["Ruan Greywood"], "U15A Cricket", ["cricket", "batting"], "published"),
@@ -130,6 +132,7 @@ SEED: dict[str, dict] = {
             },
             {
                 "headline": "Municipal Road Upgrade Site Visit",
+                "photographer": "Tumelo Demo-Sample",
                 "date": "20260227", "city": "Sample Municipality",
                 "dept": "Department of Transport (Demo)",
                 "photos": [
@@ -280,7 +283,7 @@ def seed_tenant(tenant: str, data_dir) -> dict:
                 rng = random.Random(f"{tenant}:{n}")
                 synth_jpeg(path, rng, cfg.accent, f"#{n:03d}")
                 _write_iptc(
-                    path, byline=plan["photographer"], headline=spec["headline"],
+                    path, byline=spec.get("photographer", plan["photographer"]), headline=spec["headline"],
                     caption=caption, keywords=_keywords(tenant, spec, photo),
                     city=spec["city"], date=spec["date"], rights=plan["rights"],
                 )

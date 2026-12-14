@@ -52,10 +52,12 @@ def test_seed_year_and_fields(seeded):
     root, _ = seeded
     pro = demo_store.list_operator_photos("pro-sportlens", data_dir=root)
     assert all(p["event_date"].startswith("2026-") for p in pro)
-    assert all(p["location"] for p in pro)
+    assert all(p["location"] is None for p in pro)  # location is not enabled for pro
+    assert all(p["department"] is None for p in pro)
     assert any(p["rights_holder"] and p["usage_terms"] for p in pro)
     gov = demo_store.list_operator_photos("government-media-archive", data_dir=root)
-    assert all(p["department"] and p["release_status"] for p in gov)
+    assert all(p["department"] and p["release_status"] and p["location"] for p in gov)
+    assert all(p["team"] is None for p in gov)  # team is not enabled for government
     school = demo_store.list_operator_photos("school-sportlens", data_dir=root)
     assert any(p["team"] == "U15A Cricket" for p in school)
 
@@ -82,3 +84,26 @@ def test_seed_refuses_uploads_dir():
     with pytest.raises(demo_store.DemoConfigError):
         seed_demo.seed_all(REPO / "uploads" / "demo")
     assert seed_demo.main(["--data-dir", str(REPO / "uploads" / "demo")]) == 2
+
+
+def test_seed_has_multiple_photographers_per_tenant(seeded):
+    root, _ = seeded
+    for t in demo_tenants.list_tenants():
+        names = demo_store.list_photographers(t.slug, data_dir=root)
+        assert len(names) >= 2, t.slug
+        # and they shot different events (continuity across photographers)
+        by_event = {}
+        for p in demo_store.list_operator_photos(t.slug, data_dir=root):
+            by_event.setdefault(p["event_headline"], set()).add(p["photographer"])
+        assert len({next(iter(v)) for v in by_event.values()}) >= 2
+
+
+def test_seed_stores_basenames_only(seeded):
+    import sqlite3
+    root, _ = seeded
+    for t in demo_tenants.list_tenants():
+        con = sqlite3.connect(root / t.slug / "demo.db")
+        for orig, prev in con.execute("SELECT original_path, preview_path FROM photos"):
+            assert "/" not in orig and "/" not in prev
+            assert (root / t.slug / "media" / prev).is_file()
+        con.close()
