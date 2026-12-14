@@ -1,4 +1,3 @@
-import json
 #!/usr/bin/env python3
 """
 api.py — FastAPI web API for the Trustory Images photo platform.
@@ -15,7 +14,6 @@ import os
 import uuid
 from html import escape
 from pathlib import Path
-from urllib.parse import unquote
 
 import requests
 from dotenv import load_dotenv
