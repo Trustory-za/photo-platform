@@ -10,4 +10,5 @@ uploads/
 logs/
 test_output/
 photos.db
-.claude/demo_data/
+.claude/
+demo_data/
