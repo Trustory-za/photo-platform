@@ -58,10 +58,15 @@ Fresh `mktemp -d` directory (deleted afterwards); `scripts/seed_demo.py --data-d
    - urllib3 2.7.0: PYSEC-2026-4175, PYSEC-2026-4176, PYSEC-2026-4177 (fix 2.8.0); pulled in by requests
    - pip 24.0 (venv tooling): PYSEC-2026-196, 1795, 1796, 2875, 2876, 3721 (fix up to 26.2)
    - setuptools 79.0.1 (venv tooling): PYSEC-2026-3447 (fix 83.0.0), GHSA-xmj3-9gf7-h52w (fix 84.1.0)
-   These were deliberately **not** upgraded in this gate (no forced upgrades; starlette may be capped by fastapi's constraints, which was not checked). Not a blocker for the Pillow merge, but starlette is the framework serving the demo, so decide before exposing it.
+   These were deliberately **not** upgraded in this gate (no forced upgrades; independent review checked the cap: fastapi 0.136.3 requires `starlette>=0.46.0` with no upper cap, and a fresh dry-run resolve of `requirements.txt` on Python 3.11 yields starlette 1.10.0, anyio 4.16.0, urllib3 2.8.0 and certifi 2026.11.20, all above the fix versions, so `pip-audit -r requirements.txt` reports none. That result depends on what PyPI serves on build day because transitive packages are unpinned. Required before the Oracle build: a reviewed hash-pinned lock/constraints file, audited, and a freshly built venv with current pip/setuptools. The existing local `./venv` stays vulnerable and must not be reused). Not a blocker for the Pillow merge, but starlette is the framework serving the demo, so decide before exposing it.
 2. Transitive dependencies are unpinned, so builds are not reproducible. Recommend a constraints/lock file generated after the transitive bumps above.
 3. aarch64 and Python 3.12 runtime behaviour is **UNVERIFIED** (wheels exist; nothing executed). `pyftpdlib` imports `asyncore`, removed in Python 3.12; production FTP only, not the demo.
 4. `requirements-dev.txt` (pytest, httpx): clean.
 
 ## Merge recommendation
 The Pillow pin change should merge: it clears all 67 reported rows, needs no code change, and passes the full suite plus a live end-to-end run. Item 1 (starlette/urllib3/anyio/certifi in the existing venv) is a separate follow-up that should be resolved or consciously accepted before the Oracle build.
+
+
+## Independent review notes (2026-12-14)
+- Minor: Pillow `DecompressionBombError` is not caught in `_apply_watermark` (unchanged by the upgrade; the demo ingests no untrusted uploads). Handle before any real upload path.
+- Minor: a tracked junk file under frontend `app/` (name ending `.tsx"}`) broke Tailwind's glob detection; left in place; the `source(none)` workaround was verified not to drop classes.
