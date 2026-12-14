@@ -15,6 +15,7 @@ This module deliberately imports neither ``database`` nor ``api``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -102,6 +103,24 @@ CREATE INDEX IF NOT EXISTS idx_audit_photo ON audit_events(photo_id);
 
 class DemoConfigError(RuntimeError):
     """Raised when DEMO_DATA_DIR is missing or unsafe."""
+
+
+class DemoIngestError(RuntimeError):
+    """Raised when an ingest would overwrite or alias different content."""
+
+
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _norm_sha(value) -> str:
+    """Normalise (strip + lowercase) and strictly validate a SHA-256 hex digest.
+    Raises ValueError for anything else; called before any filesystem/DB use."""
+    if not isinstance(value, str):
+        raise ValueError("content_sha256 must be a string")
+    sha = value.strip().lower()
+    if not _SHA256_RE.fullmatch(sha):
+        raise ValueError("content_sha256 must be 64 lowercase hex characters")
+    return sha
 
 
 # ── Paths ────────────────────────────────────────────────────────────
@@ -372,72 +391,142 @@ def ingest_from_pipeline_result(tenant: str, result: dict, *, data_dir=None,
 
     headline = (result.get("headline") or _first(iptc.get("headline")) or "Unknown Event").strip()
 
-    init_tenant(tenant, data_dir)  # ingest is an offline write path
-    media = tenant_media_dir(tenant, data_dir)
+    sha = _norm_sha(result.get("content_sha256"))  # validate before any fs/DB use
+    src_preview = Path(str(result["preview_path"]))
     # The pipeline's absolute (and possibly nested) paths are reduced to
     # basenames; the preview is placed directly in the tenant media dir so a
     # basename is all that is needed to find it again.
-    src_preview = Path(str(result["preview_path"]))
     base_name = _safe_name(src_preview.name)
     original_name = _safe_name(Path(str(result["original_path"])).name)
     if base_name is None or original_name is None:
         raise ValueError("pipeline result has an unsafe file name")
-    # Prefix with the content hash so two photos whose previews share a
-    # basename can never overwrite or alias each other in the media dir.
-    sha = str(result["content_sha256"])
-    preview_name = _safe_name(f"{sha[:16].lower()}_{base_name}")
-    if preview_name is None:
+    # The FULL content hash is part of the name, so two different photos can
+    # never share a destination, however similar their hashes or basenames.
+    preview_name = _safe_name(f"{sha}_{base_name}")
+    if preview_name is None or len(preview_name.encode("utf-8")) > 255:
         raise ValueError("pipeline result has an unsafe file name")
-    with closing(_connect(tenant, data_dir, write=True)) as con:
+
+    init_tenant(tenant, data_dir)  # ingest is an offline write path (guards run first)
+    already = photo_id_by_hash(tenant, sha, data_dir=data_dir)
+    if already is not None:  # idempotent: nothing to place, source no longer needed
+        return already
+    if src_preview.is_symlink() or not src_preview.is_file():
+        raise ValueError("pipeline preview is not a regular file")
+    media = tenant_media_dir(tenant, data_dir)
+    dest = media / preview_name
+    incoming_digest = _file_sha256(src_preview)
+
+    con = _connect(tenant, data_dir, write=True)
+    con.isolation_level = None  # explicit transaction control below
+    tmp: Path | None = None
+    placed = False
+    try:
+        # The write lock is held from here to COMMIT, so the existence check,
+        # the placement and the row insert are one atomic unit.
+        con.execute("BEGIN IMMEDIATE")
         existing = con.execute(
             "SELECT id FROM photos WHERE content_sha256 = ?", (sha,)
         ).fetchone()
         if existing:
+            con.execute("ROLLBACK")
             return existing["id"]
-        dest = media / preview_name
-        moved = False
+
+        tmp = media / f".ingest-{os.getpid()}-{os.urandom(6).hex()}.tmp"
+        shutil.copyfile(src_preview, tmp)
         try:
-            # Insert first (transaction stays open), then move the file, then
-            # commit. Any failure rolls the row back and restores the file.
-            cur = con.execute(
-                """INSERT INTO photos (content_sha256, original_path, preview_path, headline,
-                       event_date, location, caption, photographer, keywords, people, team,
-                       department, rights_holder, usage_terms, release_status, created_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (
-                    sha,
-                    original_name,
-                    preview_name,
-                    headline,
-                    _iso_date(result.get("date_created")),
-                    _read_city(result),
-                    _first(iptc.get("caption/abstract")),
-                    result.get("photographer") or _first(iptc.get("by-line")),
-                    ", ".join(plain),
-                    json.dumps(people),
-                    fields["team"],
-                    fields["department"],
-                    fields["rights_holder"],
-                    fields["usage_terms"],
-                    fields["release_status"],
-                    _now(),
-                ),
-            )
-            photo_id = cur.lastrowid
-            _add_audit(con, photo_id, "ingested", actor_role)
-            if not dest.exists() and src_preview.is_file():
-                shutil.move(str(src_preview), str(dest))
-                moved = True
-            con.commit()
-        except BaseException:
-            con.rollback()
-            if moved and dest.exists() and not src_preview.exists():
-                try:
-                    shutil.move(str(dest), str(src_preview))
-                except OSError:
-                    pass
-            raise
-        return photo_id
+            os.link(tmp, dest)  # never overwrites: fails if dest exists
+            placed = True
+        except FileExistsError:
+            _require_identical(dest, incoming_digest)  # reuse only identical bytes
+
+        cur = con.execute(
+            """INSERT INTO photos (content_sha256, original_path, preview_path, headline,
+                   event_date, location, caption, photographer, keywords, people, team,
+                   department, rights_holder, usage_terms, release_status, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                sha,
+                original_name,
+                preview_name,
+                headline,
+                _iso_date(result.get("date_created")),
+                _read_city(result),
+                _first(iptc.get("caption/abstract")),
+                result.get("photographer") or _first(iptc.get("by-line")),
+                ", ".join(plain),
+                json.dumps(people),
+                fields["team"],
+                fields["department"],
+                fields["rights_holder"],
+                fields["usage_terms"],
+                fields["release_status"],
+                _now(),
+            ),
+        )
+        photo_id = cur.lastrowid
+        _add_audit(con, photo_id, "ingested", actor_role)
+        _commit(con)
+    except BaseException:
+        try:
+            if con.in_transaction:
+                con.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        if placed:
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+        raise
+    finally:
+        con.close()
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+    # Committed. The pipeline's copy is now redundant (move semantics); failing
+    # to remove it must not undo a successful ingest.
+    try:
+        if not os.path.samefile(src_preview, dest):
+            src_preview.unlink()
+    except OSError:
+        pass
+    return photo_id
+
+
+def _commit(con: sqlite3.Connection) -> None:
+    """Commit hook (a single seam so tests can inject a commit failure)."""
+    con.execute("COMMIT")
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _require_identical(dest: Path, digest: str) -> None:
+    """An existing destination may be reused only if it is a regular, non-symlink
+    file whose bytes hash to ``digest``. Anything else is refused untouched."""
+    try:
+        fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise DemoIngestError("preview destination exists and cannot be reused") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise DemoIngestError("preview destination is not a regular file")
+        h = hashlib.sha256()
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+    finally:
+        os.close(fd)
+    if h.hexdigest() != digest:
+        raise DemoIngestError("preview destination exists with different content")
 
 
 # ── Reads ────────────────────────────────────────────────────────────
@@ -690,6 +779,10 @@ def set_state(tenant: str, photo_id, publication_state: str | None,
 
 
 def photo_id_by_hash(tenant: str, content_sha256: str, *, data_dir=None) -> int | None:
+    try:
+        content_sha256 = _norm_sha(content_sha256)
+    except ValueError:
+        return None
     with closing(_connect(tenant, data_dir)) as con:
         row = con.execute(
             "SELECT id FROM photos WHERE content_sha256 = ?", (content_sha256,)

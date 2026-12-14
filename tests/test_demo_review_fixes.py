@@ -117,9 +117,9 @@ def test_ingest_converts_absolute_and_nested_pipeline_paths(tmp_path, monkeypatc
         "preview_path": str(nested / "preview_a.jpg"), "iptc": {},
     })
     prev, orig = sql(d, SCHOOL, "SELECT preview_path, original_path FROM photos")[0]
-    assert (prev, orig) == ("a" * 16 + "_preview_a.jpg", "original_a.jpg")
+    assert (prev, orig) == ("a" * 64 + "_preview_a.jpg", "original_a.jpg")
     path = demo_store.get_preview_file(SCHOOL, pid, operator=True)
-    assert path == (d / SCHOOL / "media" / ("a" * 16 + "_preview_a.jpg")).resolve()
+    assert path == (d / SCHOOL / "media" / ("a" * 64 + "_preview_a.jpg")).resolve()
 
 
 def _result(src_dir, sha, body):
@@ -143,7 +143,7 @@ def test_same_preview_basename_does_not_collide(tmp_path, monkeypatch):
     f2 = demo_store.get_preview_file(SCHOOL, id2, operator=True)
     assert f1 != f2
     assert f1.read_bytes() == b"\xff\xd8ONE" and f2.read_bytes() == b"\xff\xd8TWO"
-    assert f1.name == "1" * 16 + "_preview.jpg"
+    assert f1.name == "1" * 64 + "_preview.jpg"
     assert demo_store._safe_name(f1.name) == f1.name
 
 
