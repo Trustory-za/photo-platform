@@ -44,7 +44,9 @@ _PREFIXES = {
 }
 
 # Actions that may be shown in the public (sanitised) history.
-_PUBLIC_AUDIT_ACTIONS = ("ingested", "published", "unpublished")
+_PUBLIC_AUDIT_ACTIONS = (
+    "ingested", "metadata_reviewed", "rights_cleared", "published", "unpublished",
+)
 
 # Fixed column whitelist for free-text search (never user supplied).
 _SEARCH_COLUMNS = (
@@ -505,4 +507,24 @@ def set_state(tenant: str, photo_id, publication_state: str | None,
                 con.execute("UPDATE photos SET do_not_publish = ? WHERE id = ?", (flag, pid))
                 _add_audit(con, pid, "do_not_publish_set" if flag else "do_not_publish_cleared",
                            actor_role, note)
+    return True
+
+
+def photo_id_by_hash(tenant: str, content_sha256: str, *, data_dir=None) -> int | None:
+    with closing(_connect(tenant, data_dir)) as con:
+        row = con.execute(
+            "SELECT id FROM photos WHERE content_sha256 = ?", (content_sha256,)
+        ).fetchone()
+    return row["id"] if row else None
+
+
+def add_audit_event(tenant: str, photo_id, action: str, actor_role: str,
+                    note: str | None = None, *, data_dir=None) -> bool:
+    """Append a (synthetic or real) audit event. False if the photo is unknown."""
+    pid = _coerce_id(photo_id)
+    with closing(_connect(tenant, data_dir)) as con:
+        if pid is None or con.execute("SELECT 1 FROM photos WHERE id = ?", (pid,)).fetchone() is None:
+            return False
+        with con:
+            _add_audit(con, pid, action, actor_role, note)
     return True
