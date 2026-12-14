@@ -7,10 +7,11 @@ For each package:
 
 ```
 ./venv/bin/pip download --no-deps --only-binary=:all: --platform manylinux2014_aarch64 \
+    [--platform manylinux_2_27_aarch64 --platform manylinux_2_28_aarch64  # Pillow 13 publishes these tags] \
     --python-version 3.11 -d <tmp dir> <pkg>==<ver>
 ```
 
-Results below are what pip actually returned on this machine on 2026-12-14. Only Python 3.11 was tested; other Python versions are **UNVERIFIED**. Wheels were downloaded only into a temp dir and were not installed or run on aarch64, so "wheel exists" does not mean "tested on ARM".
+Results below are what pip actually returned on this machine on 2026-12-14. Python 3.11 was tested for every package. For Pillow 13.0.0 only, the `cp312` aarch64 wheel was also downloaded (Ubuntu 24.04's default Python is 3.12); every other package on 3.12 is **UNVERIFIED**, and `pyftpdlib` (sdist only, imports `asyncore`, removed in Python 3.12) is a known risk on 3.12 (production FTP only, not the demo app). Wheels were downloaded only into a temp dir and were not installed or run on aarch64, so "wheel exists" does not mean "tested on ARM".
 
 | Package | Version | Result | Notes |
 |---|---|---|---|
@@ -22,7 +23,7 @@ Results below are what pip actually returned on this machine on 2026-12-14. Only
 | pydantic-core (transitive) | 2.46.4 | `cp311 manylinux_2_17_aarch64 / manylinux2014_aarch64` wheel | Compiled; aarch64 wheel exists. |
 | python-dotenv | 1.2.2 | `py3-none-any` wheel | Pure Python. |
 | requests | 2.34.2 | `py3-none-any` wheel | Pure Python. Used only by production `api.py`, not by the demo app. |
-| pillow | 12.2.0 | `cp311 manylinux2014_aarch64 / manylinux_2_17_aarch64` wheel | Compiled; bundles its own libjpeg etc. in the wheel. Needs a system font, see below. |
+| pillow | 13.0.0 | `cp311 manylinux_2_27_aarch64 / manylinux_2_28_aarch64` wheel (`pillow-13.0.0-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl`); also `cp312` (`pillow-13.0.0-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl`) | Compiled; bundles its own libjpeg etc. in the wheel. `Requires-Python >=3.11`. Bumped from 12.2.0 on 2026-12-14 to clear 67 pip-audit rows (55 unique IDs) (see `DEPENDENCY_SECURITY_GATE.md`). Downloaded only, not run on aarch64: **UNVERIFIED on real ARM hardware**. Needs a system font, see below. |
 | iptcinfo3 | 2.3.0 | `py3-none-any` wheel | Pure Python. |
 | pyftpdlib | 2.2.0 | **No wheel of any kind for the aarch64 query** (`from versions: none`) | Only an sdist (`pyftpdlib-2.2.0.tar.gz`) was available. It installs from source, so the VM needs `pip` + `setuptools` (and possibly a compiler: **UNVERIFIED**). Production FTP only; the demo app does not import it. |
 | watchdog | 6.0.0 | `py3-none-manylinux2014_aarch64` wheel | aarch64 wheel exists. Production watcher only. |
@@ -50,3 +51,6 @@ Package to install on the VM:
 - Oracle Linux / RHEL family: the `dejavu-sans-fonts` package installs under a different directory that is **not** in the list above (believed to be `/usr/share/fonts/dejavu-sans-fonts/`; **UNVERIFIED** — not checked on a VM). Either symlink it to `/usr/share/fonts/truetype/dejavu/` or add the path to `candidate_paths`.
 
 If no font is found, `_find_best_font` falls back to Pillow's built-in bitmap font (`ImageFont.load_default()`), so the pipeline and the seeder keep working. The watermark is then drawn at the built-in font's fixed small size, so it is much less prominent than intended. Both fallbacks are covered by `tests/test_demo_font_fallback.py`. Do not rely on the fallback for a real demo: install the font package.
+
+## Security audit (2026-12-14)
+`pip-audit -r requirements.txt` (full resolve and `--no-deps`) reports **No known vulnerabilities** with `pillow==13.0.0`; the previous pin `12.2.0` had 67 rows (55 unique IDs). Details, the installed-venv audit (stale unpinned transitive packages) and the end-to-end proof are in `DEPENDENCY_SECURITY_GATE.md`.

@@ -10,7 +10,7 @@ export DEMO_DATA_DIR=/tmp/demo_data       # anywhere outside uploads/ and the re
 ```
 - Generates abstract Pillow images (no photographs, no real people), embeds IPTC, runs them through the real `process_image.process_image` with each tenant's watermark text, and stores them in per-tenant SQLite files.
 - Idempotent: re-running reports `created=0` (SHA-256 dedup).
-- Needs a system TTF font for a proper watermark; see `ARM64_DEPENDENCY_REVIEW.md`.
+- Needs a system TTF font for a proper watermark; see `ARM64_DEPENDENCY_REVIEW.md`. Pillow is pinned at 13.0.0 (security gate: `DEPENDENCY_SECURITY_GATE.md`); run `pip install -r requirements.txt` so the old 12.2.0 is not kept.
 - The repo's `.gitignore` ignores `demo_data/` if you place the data inside the checkout; `uploads/` and the repo root itself are refused.
 
 ## 2. Run
