@@ -21,6 +21,11 @@ DEMO_CORS_ORIGINS=http://localhost:3000 \
 ```
 Optional operator mode: add `DEMO_OPERATOR_KEY=<some long random value>` and send it as `X-Operator-Key`.
 
+### Requirements to keep in mind
+- **Data is relocatable.** The databases store file basenames only, so `$DEMO_DATA_DIR` can be copied (`cp -a`/`rsync`/restore from backup) to another path or host and served by pointing `DEMO_DATA_DIR` at the copy; nothing needs rewriting. Preview files must live directly in `<tenant>/media/`. Databases seeded by an older build (absolute paths) must be re-seeded.
+- **`NEXT_PUBLIC_DEMO_API_URL` must be set for production frontend builds** (`next build` with `NODE_ENV=production`), and must be `https://`. The frontend refuses to build/run without it. For a local production build/start against `http://127.0.0.1:8110` set `DEMO_ALLOW_LOCAL=1` (see the frontend `docs/oracle-demo/FRONTEND_NOTES.md`).
+- `DEMO_CORS_ORIGINS` must list exact origins; `*` makes the backend refuse to start. Operator mode (`DEMO_OPERATOR_KEY`) is for `curl` on the server only.
+
 ## 3. Try it
 ```
 curl -s localhost:8110/demo/tenants
