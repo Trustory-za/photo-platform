@@ -14,6 +14,8 @@ Tenants (fixed allow-list): `pro-sportlens`, `school-sportlens`, `government-med
 ## Data layout and relocatability
 Each tenant has `<DEMO_DATA_DIR>/<tenant>/demo.db` and `<tenant>/media/`. The database stores **file basenames only** (`original_path`, `preview_path` columns hold e.g. `preview_x__abc.jpg`, never a directory). The media directory is rebuilt from `DEMO_DATA_DIR` on every read, so the whole data directory can be copied or moved (backup, restore, new VM) without rewriting rows. A name containing `/`, `\`, `..` or NUL, or one that resolves (e.g. through a symlink) outside `<tenant>/media/`, is treated as a missing file (404). The ingest step (`demo_store.ingest_from_pipeline_result`) converts the pipeline's absolute paths to basenames and moves the preview directly into `<tenant>/media/`.
 
+**Symlinks are refused.** `DEMO_DATA_DIR` is canonicalised once (a symlinked `DEMO_DATA_DIR` pointing at a real directory is allowed; everything is then resolved beneath the canonical target). Beneath it, the tenant directory, `media/`, `demo.db` and its `-wal`/`-shm`/`-journal` siblings must not be symlinks and must resolve inside the root, otherwise `demo_store` raises `DemoConfigError` (startup and seeder fail; request-time access returns a generic 503 and creates nothing). A symlinked preview file is a 404.
+
 Reads never write: tenant databases and directories are created once at startup (and by the seeder), public/operator reads open SQLite with `mode=ro`, and a missing tenant database returns a generic 503 instead of being created. Only the operator state change opens a writable connection.
 
 ## Visibility rule

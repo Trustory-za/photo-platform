@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -122,20 +123,62 @@ def data_root(data_dir=None) -> Path:
     return root
 
 
-def _tenant_dir(tenant: str, data_dir=None) -> Path:
+def _reject_symlinks(root: Path, path: Path) -> None:
+    """Fail closed unless ``path`` is beneath the canonical ``root`` and no
+    existing component between them is a symlink. Never creates anything."""
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        raise DemoConfigError("path is outside the demo data directory") from None
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        try:
+            mode = os.lstat(cur).st_mode
+        except FileNotFoundError:
+            return  # nothing beneath a missing component exists
+        except OSError:
+            raise DemoConfigError("demo data path is not accessible") from None
+        if stat.S_ISLNK(mode):
+            raise DemoConfigError("symbolic links are not allowed in the demo data tree")
+    real = Path(os.path.realpath(path))
+    if real != root and root not in real.parents:
+        raise DemoConfigError("path resolves outside the demo data directory")
+
+
+def _guarded(tenant: str, data_dir, *parts: str) -> Path:
+    """<root>/<tenant>/<parts...>, with symlink/containment checks on the
+    tenant directory and every part. ``root`` is canonical (see data_root)."""
     cfg = demo_tenants.require_tenant(tenant)  # KeyError before any fs access
-    return data_root(data_dir) / cfg.slug
+    root = data_root(data_dir)
+    path = root / cfg.slug
+    _reject_symlinks(root, path)
+    for part in parts:
+        path = path / part
+    if parts:
+        _reject_symlinks(root, path)
+    return path
+
+
+_DB_SIBLINGS = ("-wal", "-shm", "-journal")
+
+
+def _tenant_dir(tenant: str, data_dir=None) -> Path:
+    return _guarded(tenant, data_dir)
 
 
 def tenant_media_dir(tenant: str, data_dir=None) -> Path:
-    return _tenant_dir(tenant, data_dir) / "media"
+    return _guarded(tenant, data_dir, "media")
 
 
 def init_tenant(tenant: str, data_dir=None) -> Path:
-    """Create the tenant directory and schema (idempotent). Returns db path."""
+    """Create the tenant directory and schema (idempotent). Returns db path.
+
+    All symlink/containment checks run BEFORE anything is created."""
     tdir = _tenant_dir(tenant, data_dir)
-    (tdir / "media").mkdir(parents=True, exist_ok=True)
-    db_path = tdir / "demo.db"
+    media = tenant_media_dir(tenant, data_dir)
+    db_path = _db_path(tenant, data_dir)
+    media.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(db_path)) as con:
         con.executescript(_SCHEMA)
         con.commit()
@@ -143,7 +186,11 @@ def init_tenant(tenant: str, data_dir=None) -> Path:
 
 
 def _db_path(tenant: str, data_dir=None) -> Path:
-    return _tenant_dir(tenant, data_dir) / "demo.db"
+    path = _guarded(tenant, data_dir, "demo.db")
+    root = data_root(data_dir)
+    for suffix in _DB_SIBLINGS:
+        _reject_symlinks(root, path.with_name(path.name + suffix))
+    return path
 
 
 def _connect(tenant: str, data_dir=None, *, write: bool = False) -> sqlite3.Connection:
@@ -570,6 +617,8 @@ def get_preview_file(tenant: str, photo_id, operator: bool = False, *, data_dir=
         return None
     name = _safe_name(row["preview_path"])
     if name is None:
+        return None
+    if (media / name).is_symlink():
         return None
     path = (media / name).resolve()
     if path.parent != media or not path.is_file():
