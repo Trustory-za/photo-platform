@@ -1,0 +1,36 @@
+# Demo runbook (local only)
+
+This backend serves **synthetic** data and is intended to be run **locally** (loopback) or on a demo VM behind your own access controls. Do not point it at production data, do not expose it publicly without review, and do not use the production `uploads/` or any `photos.db`.
+
+## 1. Seed
+```
+cd /home/trusty/projects/photo-platform
+export DEMO_DATA_DIR=/tmp/demo_data       # anywhere outside uploads/ and the repo root
+./venv/bin/python scripts/seed_demo.py     # or: --data-dir /tmp/demo_data
+```
+- Generates abstract Pillow images (no photographs, no real people), embeds IPTC, runs them through the real `process_image.process_image` with each tenant's watermark text, and stores them in per-tenant SQLite files.
+- Idempotent: re-running reports `created=0` (SHA-256 dedup).
+- Needs a system TTF font for a proper watermark; see `ARM64_DEPENDENCY_REVIEW.md`.
+- The repo's `.gitignore` ignores `demo_data/` if you place the data inside the checkout; `uploads/` and the repo root itself are refused.
+
+## 2. Run
+```
+DEMO_DATA_DIR=/tmp/demo_data \
+DEMO_CORS_ORIGINS=http://localhost:3000 \
+./venv/bin/uvicorn demo_app:app --host 127.0.0.1 --port 8110
+```
+Optional operator mode: add `DEMO_OPERATOR_KEY=<some long random value>` and send it as `X-Operator-Key`.
+
+## 3. Try it
+```
+curl -s localhost:8110/demo/tenants
+curl -s localhost:8110/demo/pro-sportlens/home
+curl -s 'localhost:8110/demo/school-sportlens/search?q=cricket&team=U15A%20Cricket'
+curl -s -H "X-Operator-Key: $DEMO_OPERATOR_KEY" localhost:8110/demo/school-sportlens/operator/photos
+```
+
+## 4. Reset
+Stop the server and delete `$DEMO_DATA_DIR`, then re-seed.
+
+## 5. Tests
+`./venv/bin/python -m pytest -q` (demo tests seed into temp dirs and never touch production data).

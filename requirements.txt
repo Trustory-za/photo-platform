@@ -1,1 +1,9 @@
+fastapi==0.136.3
+uvicorn==0.48.0
+pydantic==2.13.4
+python-dotenv==1.2.2
+requests==2.34.2
+pillow==12.2.0
 iptcinfo3==2.3.0
+pyftpdlib==2.2.0
+watchdog==6.0.0
