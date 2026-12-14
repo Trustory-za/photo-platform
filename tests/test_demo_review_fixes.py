@@ -117,9 +117,50 @@ def test_ingest_converts_absolute_and_nested_pipeline_paths(tmp_path, monkeypatc
         "preview_path": str(nested / "preview_a.jpg"), "iptc": {},
     })
     prev, orig = sql(d, SCHOOL, "SELECT preview_path, original_path FROM photos")[0]
-    assert (prev, orig) == ("preview_a.jpg", "original_a.jpg")
+    assert (prev, orig) == ("a" * 16 + "_preview_a.jpg", "original_a.jpg")
     path = demo_store.get_preview_file(SCHOOL, pid, operator=True)
-    assert path == (d / SCHOOL / "media" / "preview_a.jpg").resolve()
+    assert path == (d / SCHOOL / "media" / ("a" * 16 + "_preview_a.jpg")).resolve()
+
+
+def _result(src_dir, sha, body):
+    src_dir.mkdir(parents=True, exist_ok=True)
+    (src_dir / "original.jpg").write_bytes(b"o" + body)
+    (src_dir / "preview.jpg").write_bytes(body)
+    return {"success": True, "content_sha256": sha, "headline": "H", "iptc": {},
+            "original_path": str(src_dir / "original.jpg"),
+            "preview_path": str(src_dir / "preview.jpg")}
+
+
+def test_same_preview_basename_does_not_collide(tmp_path, monkeypatch):
+    d = tmp_path / "demo_data"
+    monkeypatch.setenv("DEMO_DATA_DIR", str(d))
+    r1 = _result(tmp_path / "p1", "1" * 64, b"\xff\xd8ONE")
+    r2 = _result(tmp_path / "p2", "2" * 64, b"\xff\xd8TWO")
+    id1 = demo_store.ingest_from_pipeline_result(SCHOOL, r1)
+    id2 = demo_store.ingest_from_pipeline_result(SCHOOL, r2)
+    assert id1 != id2
+    f1 = demo_store.get_preview_file(SCHOOL, id1, operator=True)
+    f2 = demo_store.get_preview_file(SCHOOL, id2, operator=True)
+    assert f1 != f2
+    assert f1.read_bytes() == b"\xff\xd8ONE" and f2.read_bytes() == b"\xff\xd8TWO"
+    assert f1.name == "1" * 16 + "_preview.jpg"
+    assert demo_store._safe_name(f1.name) == f1.name
+
+
+def test_insert_failure_leaves_pipeline_file_in_place(tmp_path, monkeypatch):
+    d = tmp_path / "demo_data"
+    monkeypatch.setenv("DEMO_DATA_DIR", str(d))
+    r = _result(tmp_path / "p1", "3" * 64, b"\xff\xd8X")
+
+    def boom(*a, **k):
+        raise RuntimeError("insert failed")
+
+    monkeypatch.setattr(demo_store, "_add_audit", boom)
+    with pytest.raises(RuntimeError):
+        demo_store.ingest_from_pipeline_result(SCHOOL, r)
+    assert Path(r["preview_path"]).read_bytes() == b"\xff\xd8X"
+    assert not list(demo_store.tenant_media_dir(SCHOOL).glob("*_preview.jpg"))
+    assert sql(d, SCHOOL, "SELECT COUNT(*) FROM photos")[0][0] == 0
 
 
 # ── 2. cache headers ─────────────────────────────────────────────────

@@ -47,7 +47,7 @@ def _add_school_only_photos(root, ids=(5001, 5002)):
     """Give school-sportlens published photos whose ids exist in NO other tenant
     (seeded tenants all start at id 1 and have similar counts, so ranges overlap)."""
     media = root / SCHOOL / "media"
-    src = next(media.rglob("preview_*.jpg"))
+    src = next(media.rglob("*preview_*.jpg"))
     with sqlite3.connect(root / SCHOOL / "demo.db") as con:
         for n, pid in enumerate(ids):
             name = f"preview_extra_{pid}.jpg"

@@ -331,27 +331,34 @@ def ingest_from_pipeline_result(tenant: str, result: dict, *, data_dir=None,
     # basenames; the preview is placed directly in the tenant media dir so a
     # basename is all that is needed to find it again.
     src_preview = Path(str(result["preview_path"]))
-    preview_name = _safe_name(src_preview.name)
+    base_name = _safe_name(src_preview.name)
     original_name = _safe_name(Path(str(result["original_path"])).name)
-    if preview_name is None or original_name is None:
+    if base_name is None or original_name is None:
+        raise ValueError("pipeline result has an unsafe file name")
+    # Prefix with the content hash so two photos whose previews share a
+    # basename can never overwrite or alias each other in the media dir.
+    sha = str(result["content_sha256"])
+    preview_name = _safe_name(f"{sha[:16].lower()}_{base_name}")
+    if preview_name is None:
         raise ValueError("pipeline result has an unsafe file name")
     with closing(_connect(tenant, data_dir, write=True)) as con:
         existing = con.execute(
-            "SELECT id FROM photos WHERE content_sha256 = ?", (result["content_sha256"],)
+            "SELECT id FROM photos WHERE content_sha256 = ?", (sha,)
         ).fetchone()
         if existing:
             return existing["id"]
         dest = media / preview_name
-        if not dest.exists() and src_preview.is_file():
-            shutil.move(str(src_preview), str(dest))
-        with con:
+        moved = False
+        try:
+            # Insert first (transaction stays open), then move the file, then
+            # commit. Any failure rolls the row back and restores the file.
             cur = con.execute(
                 """INSERT INTO photos (content_sha256, original_path, preview_path, headline,
                        event_date, location, caption, photographer, keywords, people, team,
                        department, rights_holder, usage_terms, release_status, created_at)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    result["content_sha256"],
+                    sha,
                     original_name,
                     preview_name,
                     headline,
@@ -371,6 +378,18 @@ def ingest_from_pipeline_result(tenant: str, result: dict, *, data_dir=None,
             )
             photo_id = cur.lastrowid
             _add_audit(con, photo_id, "ingested", actor_role)
+            if not dest.exists() and src_preview.is_file():
+                shutil.move(str(src_preview), str(dest))
+                moved = True
+            con.commit()
+        except BaseException:
+            con.rollback()
+            if moved and dest.exists() and not src_preview.exists():
+                try:
+                    shutil.move(str(dest), str(src_preview))
+                except OSError:
+                    pass
+            raise
         return photo_id
 
 
