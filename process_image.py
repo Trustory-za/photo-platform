@@ -112,7 +112,7 @@ def _find_best_font(text, target_height, font_path=None):
     return ImageFont.load_default()
 
 
-def _apply_watermark(input_path: str, output_path: str) -> None:
+def _apply_watermark(input_path: str, output_path: str, text: str = "© The Sport Collective") -> None:
     """Create a web-sized JPEG preview with a tiled ownership watermark."""
     with Image.open(input_path) as opened:
         # Respect the camera's EXIF orientation before calculating dimensions.
@@ -125,8 +125,6 @@ def _apply_watermark(input_path: str, output_path: str) -> None:
         Image.Resampling.LANCZOS,
     )
     iw, ih = src.size
-
-    text = "© The Sport Collective"
 
     # Font size ~4 % of the shorter edge
     target_h = min(iw, ih) * 0.04
@@ -234,7 +232,7 @@ def _sha256(path: Path) -> str:
             digest.update(chunk)
     return digest.hexdigest()
 
-def process_image(input_path: str, output_dir: str) -> dict:
+def process_image(input_path: str, output_dir: str, watermark_text: str | None = None) -> dict:
     """Run the full pipeline and return a JSON-serialisable result dict."""
     now = datetime.now(timezone.utc).isoformat()
     inp = Path(input_path)
@@ -302,7 +300,10 @@ def process_image(input_path: str, output_dir: str) -> dict:
 
     # ── 6. Create watermarked preview ────────────────────────────────────
     try:
-        _apply_watermark(str(inp), str(preview_path))
+        if watermark_text is None:
+            _apply_watermark(str(inp), str(preview_path))
+        else:
+            _apply_watermark(str(inp), str(preview_path), text=watermark_text)
     except Exception as e:
         return {
             "success": False,
