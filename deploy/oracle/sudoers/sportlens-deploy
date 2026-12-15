@@ -1,0 +1,40 @@
+# /etc/sudoers.d/sportlens-deploy  (root:root 0440) -- installed by bootstrap.sh via visudo -cf.
+#
+# This file grants NO shell, NO package management, NO OS/user/firewall/SSH changes and NO
+# file editing. It lets the unprivileged operator account `sportlens-deploy` run EXACTLY the
+# command lines below, nothing else: no wildcards, no ALL command, no extra arguments.
+# Each line is an exact match, so `systemctl restart sportlens-demo-api.service foo` is denied.
+
+Defaults:sportlens-deploy !requiretty
+Defaults:sportlens-deploy env_reset
+Defaults:sportlens-deploy secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
+
+Cmnd_Alias SPORTLENS_RESTART = \
+    /usr/bin/systemctl restart sportlens-demo-api.service, \
+    /usr/bin/systemctl restart sportlens-demo-web.service
+
+Cmnd_Alias SPORTLENS_START = \
+    /usr/bin/systemctl start sportlens-demo-seed.service, \
+    /usr/bin/systemctl start sportlens-demo-backup.service
+
+Cmnd_Alias SPORTLENS_STOP = \
+    /usr/bin/systemctl stop sportlens-demo-api.service, \
+    /usr/bin/systemctl stop sportlens-demo-web.service
+
+Cmnd_Alias SPORTLENS_STATUS = \
+    /usr/bin/systemctl status sportlens-demo-api.service --no-pager, \
+    /usr/bin/systemctl status sportlens-demo-web.service --no-pager, \
+    /usr/bin/systemctl status sportlens-demo-seed.service --no-pager, \
+    /usr/bin/systemctl status sportlens-demo-backup.service --no-pager, \
+    /usr/bin/systemctl status sportlens-demo-backup.timer --no-pager, \
+    /usr/bin/systemctl status sportlens-demo-health.service --no-pager, \
+    /usr/bin/systemctl status sportlens-demo-health.timer --no-pager
+
+Cmnd_Alias SPORTLENS_JOURNAL = \
+    /usr/bin/journalctl -u sportlens-demo-api.service --no-pager -n 100, \
+    /usr/bin/journalctl -u sportlens-demo-web.service --no-pager -n 100, \
+    /usr/bin/journalctl -u sportlens-demo-seed.service --no-pager -n 100, \
+    /usr/bin/journalctl -u sportlens-demo-backup.service --no-pager -n 100, \
+    /usr/bin/journalctl -u sportlens-demo-health.service --no-pager -n 100
+
+sportlens-deploy ALL=(root) NOPASSWD: SPORTLENS_RESTART, SPORTLENS_START, SPORTLENS_STOP, SPORTLENS_STATUS, SPORTLENS_JOURNAL

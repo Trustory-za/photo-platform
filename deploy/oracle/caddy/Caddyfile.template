@@ -1,0 +1,56 @@
+# Caddyfile.template -- NOT active. Rendered by proxy-enable.sh only after the separate
+# written public-release approval. {$WEB_HOST} and {$API_HOST} are replaced with
+# validated hostnames. Two origins are needed: NEXT_PUBLIC_DEMO_API_URL must be https
+# and the API paths /demo/* collide with the frontend's own /demo/* pages.
+# Ports 80/443 must ALSO be opened in the OCI network security group (not done here).
+{
+	# No remote admin API.
+	admin off
+}
+
+# ---- Frontend --------------------------------------------------------------
+{$WEB_HOST} {
+	encode zstd gzip
+	request_body {
+		max_size 4KB
+	}
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		X-Frame-Options DENY
+		-Server
+		# Enable ONLY after HTTPS has been verified on both hosts (HSTS is sticky in browsers):
+		# Strict-Transport-Security "max-age=31536000"
+	}
+	reverse_proxy 127.0.0.1:3110
+	log {
+		output stdout
+	}
+}
+
+# ---- API --------------------------------------------------------------------
+{$API_HOST} {
+	encode zstd gzip
+	# The demo API is read-only for the public; anything else is refused at the edge.
+	@badmethod not method GET HEAD OPTIONS
+	respond @badmethod 405
+
+	# Readiness, API docs and the operator surface are never public.
+	@blocked path /ready /docs /redoc /openapi.json /demo/*/operator /demo/*/operator/*
+	respond @blocked 404
+
+	request_body {
+		max_size 4KB
+	}
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		X-Frame-Options DENY
+		-Server
+		# Strict-Transport-Security "max-age=31536000"
+	}
+	reverse_proxy 127.0.0.1:8110
+	log {
+		output stdout
+	}
+}

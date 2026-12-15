@@ -1,0 +1,12 @@
+# Installed DISABLED by bootstrap.sh. Enable after the first successful `activate`:
+#   sudo systemctl enable --now sportlens-demo-health.timer   (admin, not sportlens-deploy)
+[Unit]
+Description=SportLens demo health probe every 5 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+Unit=sportlens-demo-health.service
+
+[Install]
+WantedBy=timers.target

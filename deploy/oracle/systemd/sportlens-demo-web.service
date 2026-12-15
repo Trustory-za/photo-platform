@@ -1,0 +1,62 @@
+# Demo frontend (Next.js `next start`, loopback only). Installed + ENABLED by bootstrap.sh,
+# started by deploy.sh activate.
+[Unit]
+Description=SportLens demo web (loopback 127.0.0.1:3110)
+After=network.target sportlens-demo-api.service
+ConditionPathExists=/srv/sportlens/current/frontend/node_modules/next/dist/bin/next
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=sportlens-web
+Group=sportlens-web
+SupplementaryGroups=sportlens-app
+WorkingDirectory=/srv/sportlens/current/frontend
+# DEMO_API_URL, NODE_ENV, NEXT_TELEMETRY_DISABLED (+ DEMO_ALLOW_LOCAL=1 ONLY for tunnel tests).
+EnvironmentFile=/etc/sportlens/web.env
+Environment=NODE_OPTIONS=--max-old-space-size=1024
+ExecStart=/opt/node/bin/node node_modules/next/dist/bin/next start -H 127.0.0.1 -p 3110
+Restart=on-failure
+RestartSec=3
+
+# --- sandbox -------------------------------------------------------------
+# No ReadWritePaths on purpose: the release tree is read-only. Tested (x86_64): demo routes
+# work read-only; only the unused next/image optimiser tries to write .next/cache/images
+# (logs EACCES, still serves). Add a dedicated writable dir only if the ARM64 acceptance
+# test (runbook section 6) shows the demo itself needs it.
+# No MemoryDenyWriteExecute: V8 needs W+X pages for its JIT.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadOnlyPaths=/srv/sportlens
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Talks only to the loopback API; no outbound internet (remote image fetching is blocked).
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=1500M
+TasksMax=256
+
+[Install]
+WantedBy=multi-user.target

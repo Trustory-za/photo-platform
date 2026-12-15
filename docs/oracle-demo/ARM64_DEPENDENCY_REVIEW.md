@@ -54,3 +54,10 @@ If no font is found, `_find_best_font` falls back to Pillow's built-in bitmap fo
 
 ## Security audit (2026-12-14)
 `pip-audit -r requirements.txt` (full resolve and `--no-deps`) reports **No known vulnerabilities** with `pillow==13.0.0`; the previous pin `12.2.0` had 67 rows (55 unique IDs). Details, the installed-venv audit (stale unpinned transitive packages) and the end-to-end proof are in `DEPENDENCY_SECURITY_GATE.md`.
+
+## Update 2026-12-15
+- Hash-pinned lock files now exist in the repo root: `requirements.lock`, `requirements-dev.lock`, `requirements-build.lock` (generated for Python 3.12 with `uv pip compile --generate-hashes --universal`). The deployment package installs from them with `--require-hashes` (`deploy/oracle/deploy.sh build`).
+- **Python 3.12 is the VM target** (Ubuntu 24.04 ships 3.12.x).
+- Per-package aarch64 evidence is produced by `deploy/oracle/tools/aarch64_wheel_audit.py` and recorded in `ARM64_WHEEL_EVIDENCE.md`.
+- The earlier claim that pyftpdlib imports `asyncore` (removed in Python 3.12) is **resolved** by the locked `pyasyncore` / `pyasynchat` backports, which are in `requirements.lock`. Status: tested on x86_64 Python 3.12, **aarch64 unproven** until the on-VM acceptance tests in `DEPLOYMENT_RUNBOOK.md` section 6 pass.
+- pyftpdlib is sdist-only, so it is built with `--no-build-isolation` against the pinned setuptools/wheel from `requirements-build.lock`; no compiler is needed (pure Python).

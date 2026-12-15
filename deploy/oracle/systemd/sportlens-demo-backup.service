@@ -1,0 +1,50 @@
+# Daily backup of the SQLite DBs + media (see backup.sh). Triggered by the .timer or by
+# `sudo systemctl start sportlens-demo-backup.service`. Backups stay ON THE VM: Oracle must
+# never be the only copy, so the operator pulls them off-box (runbook section 7).
+[Unit]
+Description=SportLens demo backup (sqlite .backup + media tar + SHA256SUMS)
+ConditionPathExists=/srv/sportlens/current/backend/deploy/oracle/backup.sh
+
+[Service]
+Type=oneshot
+User=sportlens-api
+Group=sportlens-api
+SupplementaryGroups=sportlens-app
+WorkingDirectory=/srv/sportlens/backup
+Environment=DEMO_DATA_DIR=/srv/sportlens/data
+ExecStart=/srv/sportlens/current/backend/deploy/oracle/backup.sh
+TimeoutStartSec=900
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadOnlyPaths=/srv/sportlens
+# data/ must be writable only so sqlite can take its read lock / journal files while
+# producing a consistent copy; backup.sh never writes anything there itself.
+ReadWritePaths=/srv/sportlens/backup /srv/sportlens/data
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+# Group-readable (0750 dirs / 0640 files) so sportlens-deploy can copy backups off the box.
+UMask=0027
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+IPAddressDeny=any
+MemoryMax=512M
+TasksMax=64

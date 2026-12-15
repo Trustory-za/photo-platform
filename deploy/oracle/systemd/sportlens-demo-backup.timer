@@ -1,0 +1,13 @@
+# Installed DISABLED by bootstrap.sh. Enable only after the first successful `activate`:
+#   sudo systemctl enable --now sportlens-demo-backup.timer   (admin, not sportlens-deploy)
+[Unit]
+Description=SportLens demo daily backup
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=15min
+Persistent=true
+Unit=sportlens-demo-backup.service
+
+[Install]
+WantedBy=timers.target
