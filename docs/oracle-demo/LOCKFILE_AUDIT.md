@@ -41,7 +41,7 @@ Install (this is exactly what `deploy/oracle/deploy.sh build` does):
 
 The fresh venv was built from the three locks with `--require-hashes` on CPython 3.12.3 (x86_64), `pip check` printed "No broken requirements found", and the full backend suite ran there:
 
-    python -m pytest -q  ->  297 passed   (234 pre-existing tests + 63 deployment-package tests)
+    python -m pytest -q  ->  313 passed   (234 pre-existing tests + 79 deployment-package tests)
 
 ## Limits of this evidence
 - pip-audit only reports advisories known to its database on the day it was run; re-run before every deployment (`pip-audit -r requirements.lock --require-hashes --disable-pip`).

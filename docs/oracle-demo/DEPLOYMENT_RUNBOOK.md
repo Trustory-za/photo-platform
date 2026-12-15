@@ -55,20 +55,20 @@ Consequences:
 
 Run as the initial account, with sudo (this is the only time broad rights are used).
 
-**Run bootstrap only from an admin- or root-owned copy of the package**, e.g. `~/oracle-package` in the initial account's home, or `/root/sportlens-package`. Never run it from `/srv/sportlens/app/**` (the deploy account can write there) or from `sportlens-deploy`'s home. Because bootstrap runs as root and installs the unit and sudoers files that sit next to it, it refuses to start unless its directory and every parent up to `/` is owned by root or by the invoking admin, is not group- or world-writable, and is not owned by `sportlens-deploy`. It also refuses symlinked package files, and it *parses* `versions.env` (strict `KEY=VALUE`, 64-hex hash) instead of sourcing it. If it refuses, copy the package somewhere trusted and `chmod -R go-w` it.
+**Run bootstrap only from an admin- or root-owned copy of the package**, e.g. `~/oracle-package` in the initial account's home, or `/root/sportlens-package`. Never run it from `/srv/sportlens/app/**` (the deploy account can write there) or from `sportlens-deploy`'s home. Because bootstrap runs as root and installs the unit and sudoers files that sit next to it, it refuses to start unless its directory and every parent up to `/` is owned by root or by the invoking admin, is not group- or world-writable, and is not owned by `sportlens-deploy`. It also refuses to start if **any file or directory inside the package** is not owned by root or the invoking admin, or is group- or world-writable (it prints the first offenders), refuses symlinked package files, and it *parses* `versions.env` (strict `KEY=VALUE`, 64-hex hash) instead of sourcing it. If it refuses, copy the package somewhere trusted and `chmod -R go-w` it. **Re-run bootstrap only while `sportlens-deploy` is idle** (no `deploy.sh` running, no active login): that account owns `/srv/sportlens/app/**`, and bootstrap re-checks for symlinks and uses `chown -h`, but a quiet account removes the race entirely.
 
 ```bash
 # From the VPS: copy the package (small; no secrets in it)
 scp -r deploy/oracle ubuntu@<VM>:~/oracle-package
 ssh ubuntu@<VM>
-chmod -R go-w ~/oracle-package        # the umask of the initial account may leave group-write set
+chmod -R go-w ~/oracle-package        # REQUIRED after scp: the umask may leave group-write set on files and dirs; bootstrap checks every file
 cd ~/oracle-package
 sudo ./bootstrap.sh --check      # read-only: lists what WOULD change; exit 2 = drift (expected the first time)
 sudo ./bootstrap.sh --apply      # idempotent; safe to run again
 sudo ./bootstrap.sh --check      # now must say "no drift" (exit 0)
 ```
 
-What `--apply` does: checks aarch64 + Ubuntu 24.04; installs the apt packages (`ca-certificates curl git python3.12 python3.12-venv sqlite3 openssl fonts-dejavu-core iproute2 xz-utils sudo openssh-client`; no compiler, no Caddy, no `python3-pip` because the venv bundles its own pip; `apt-get` waits up to 300 s for the dpkg lock); installs Node 22.24.0 from the official tarball after checking its pinned sha256; creates `sportlens-deploy` (login by key only), `sportlens-api`, `sportlens-web` (no login) and group `sportlens-app`; creates the layout below and `/etc/sportlens`; installs the systemd units (api/web *enabled but not started*, timers installed but *not enabled*); installs `/etc/sudoers.d/sportlens-deploy` after `visudo -cf`; creates `/etc/sportlens/api.env` and `web.env` from the examples **only if absent**.
+What `--apply` does: checks aarch64 + Ubuntu 24.04; installs the apt packages (`ca-certificates curl git python3.12 python3.12-venv sqlite3 openssl fonts-dejavu-core iproute2 xz-utils sudo openssh-client python3`; no compiler, no Caddy, no `python3-pip` because the venv bundles its own pip; `apt-get` waits up to 300 s for the dpkg lock); installs Node 22.24.0 from the official tarball after checking its pinned sha256; creates `sportlens-deploy` (login by key only), `sportlens-api`, `sportlens-web` (no login) and group `sportlens-app`; creates the layout below and `/etc/sportlens`; installs the systemd units (api/web *enabled but not started*, timers installed but *not enabled*); installs `/etc/sudoers.d/sportlens-deploy` after `visudo -cf`; creates `/etc/sportlens/api.env` and `web.env` from the examples **only if absent**.
 
 Layout (owner:group mode):
 
@@ -259,6 +259,8 @@ ssh -N -L 3110:127.0.0.1:3110 -L 8110:127.0.0.1:8110 sportlens-deploy@<VM>
 # then in a browser on that machine: http://127.0.0.1:3110/pro-sportlens
 ```
 
+**CORS and `api.env`:** `api.env` ships with `DEMO_CORS_ORIGINS=https://CHANGE-ME-web-host`. That does **not** block the tunnel test and `healthcheck.sh` passes regardless: CORS is not involved in this demo's browser path, because the preview images are plain `<img>` tags (not CORS-checked) and the SSR pages fetch the API server-side (see the frontend repo's `docs/oracle-demo/FRONTEND_NOTES.md`: "CORS is not involved"). The value only has to be syntactically valid for the API to start (no `*` anywhere in it); setting it to `http://127.0.0.1:3110` for the tunnel test is harmless but not required. It matters only if something later makes direct browser `fetch` calls to the API, and for the public release (section 8).
+
 **Both ports are needed.** The page itself comes from port 3110 (web). The browser then loads the photo previews directly from the API at `http://127.0.0.1:8110` (that address is baked into the page at build time), so without the second tunnel the page loads but every image is broken.
 
 ## 5. Health and readiness
@@ -385,7 +387,7 @@ None of the following is in this package's authority. It needs Charlé's separat
 1. Two DNS names (one for the web host, one for the API host; they must be different origins).
 2. Rebuild the frontend with `deploy.sh build <backend-sha> <frontend-sha> --api-url https://<api host>`, then `activate`. A `--tunnel-test` release is refused after approval.
 3. Admin creates `/etc/sportlens/PUBLIC_RELEASE_APPROVED`, sets `DEMO_CORS_ORIGINS=https://<web host>` in `api.env`, and removes `DEMO_ALLOW_LOCAL` from `web.env`.
-4. Decide the Caddy package source (section 9), install it, then `sudo ./proxy-enable.sh --web-host <web> --api-host <api>`.
+4. Decide the Caddy package source (section 9), install it, then, **only from the admin/root-owned copy of the package** (`~/oracle-package`, or `/root/sportlens-package` if that is where it was placed; the same copy bootstrap ran from, re-copied and `chmod -R go-w` if it was updated): `cd ~/oracle-package && sudo ./proxy-enable.sh --web-host <web> --api-host <api>`. Never run it from `~/oracle` of `sportlens-deploy` (deploy-writable) or from `/srv/sportlens/app/**`: it runs as root and installs `caddy/Caddyfile.template` from beside itself, so it applies the same trust check as bootstrap (directory, every parent and every file inside must be root/admin-owned and not group/world-writable) and refuses otherwise.
 5. Open 80/443 in the OCI network security group (the script does not touch any firewall); then `systemctl enable --now caddy`.
 6. Enable HSTS in the Caddyfile only after HTTPS is verified on both hosts.
 7. Run `healthcheck.sh --external` and the external check list below.

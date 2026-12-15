@@ -53,7 +53,10 @@ die()     { say "FAIL" "$1" >&2; exit 1; }
 # or to any parent of it, running the script would hand them root. So, before anything else
 # (even --check), refuse unless SCRIPT_DIR and EVERY parent up to / is owned by root or by the
 # invoking admin, is not group/world-writable, and is not owned by sportlens-deploy.
-# SCRIPT_DIR is resolved physically (pwd -P) so a symlinked path cannot hide a parent.
+# SCRIPT_DIR is resolved physically (pwd -P) so a symlinked path cannot hide a parent. Every file
+# and directory inside SCRIPT_DIR must be root/admin-owned and not group/world-writable too.
+# (This function is deliberately duplicated inline in proxy-enable.sh: a shared helper file would
+# be loaded before it is trusted.)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 if [[ "$MODE" == apply && "$EUID" -ne 0 ]]; then
@@ -61,7 +64,7 @@ if [[ "$MODE" == apply && "$EUID" -ne 0 ]]; then
 fi
 
 check_trusted_path() {
-  local admin_uid="${SUDO_UID:-$EUID}" d="$SCRIPT_DIR" uid uname mode bad=0
+  local admin_uid="${SUDO_UID:-$EUID}" d="$SCRIPT_DIR" uid uname mode bad=0 hits
   while :; do
     read -r uid uname mode < <(stat -c '%u %U %a' "$d")
     if [[ "$uname" == "sportlens-deploy" ]]; then
@@ -76,16 +79,26 @@ check_trusted_path() {
     [[ "$d" == "/" ]] && break
     d="$(dirname "$d")"
   done
+  # Everything INSIDE the package dir too: any file or directory not owned by root/the admin,
+  # or group/world-writable, could be swapped by that other user before root reads it.
+  # Symlinks are exempt from the mode test (always 0777) but not from the owner test.
+  hits="$(find "$SCRIPT_DIR" \( ! -uid 0 ! -uid "$admin_uid" \) -o \( -not -type l -perm /022 \) -print 2>&1)" \
+    || { say "FAIL" "could not scan $SCRIPT_DIR" >&2; bad=1; }
+  if [[ -n "$hits" ]]; then
+    say "FAIL" "entries inside the package are not root/admin-owned or are group/world-writable (first 5):" >&2
+    printf '%s\n' "$hits" | head -n 5 | sed 's/^/               /' >&2
+    bad=1
+  fi
   if ((bad)); then
-    cat >&2 <<EOF
-bootstrap.sh refuses to run from here: this directory (or a parent) is writable by someone
-other than root/the invoking admin, or is owned by sportlens-deploy. Because bootstrap runs
+    cat >&2 <<MSG
+bootstrap.sh refuses to run from here: this directory (or a parent, or a file inside it) is writable
+by someone other than root/the invoking admin, or is owned by someone else. Because bootstrap.sh runs
 as root and installs files from its own directory, that would be a root escalation path.
 Fix: copy the package to a root- or admin-owned directory that nobody else can write to, e.g.
   sudo install -d -m 0755 /root/sportlens-package   (then copy deploy/oracle into it), or
   ~/oracle-package of the initial admin account (chmod -R go-w, home dir not group-writable)
 and run it from there. Never run it from /srv/sportlens/app/** or from sportlens-deploy's home.
-EOF
+MSG
     exit 1
   fi
 }
@@ -155,8 +168,9 @@ step_platform() {
 
 # ---------------------------------------------------------------- 2. apt
 # No python3-pip: the venv bundles its own pip. openssh-client is for the optional deploy-key fetch.
+# python3 (system) is used by healthcheck.sh and backup.sh --restore-test for JSON parsing.
 APT_PACKAGES=(ca-certificates curl git python3.12 python3.12-venv sqlite3
-  openssl fonts-dejavu-core iproute2 xz-utils sudo openssh-client)
+  openssl fonts-dejavu-core iproute2 xz-utils sudo openssh-client python3)
 
 step_apt() {
   local missing=() p st
@@ -281,6 +295,10 @@ step_users() {
 }
 
 # ---------------------------------------------------------------- 5. dirs
+# Re-runs should happen while sportlens-deploy is idle (no deploy.sh running, no login): the deploy
+# account owns /srv/sportlens/app/**, so it could swap a path for a symlink between the check
+# and the chown/chmod. Mitigation here: re-check [[ -L ]] immediately before each change, use
+# chown -h, and chmod only when the path is still not a symlink.
 ensure_dir() {  # ensure_dir path owner group mode
   local path="$1" owner="$2" group="$3" mode="$4"
   if [[ -L "$path" ]]; then
@@ -290,7 +308,13 @@ ensure_dir() {  # ensure_dir path owner group mode
   if [[ ! -d "$path" ]]; then
     # shellcheck disable=SC2317
     # chmod after install: setgid (2750) is not reliably applied by `install -d -m`.
-    mk() { install -d -o "$owner" -g "$group" -m "$mode" "$path"; chmod "$mode" "$path"; }
+    mk() {
+      install -d -o "$owner" -g "$group" -m "$mode" "$path"
+      [[ ! -L "$path" ]] || die "$path became a symlink during bootstrap; aborting"
+      chown -h "$owner:$group" "$path"
+      [[ ! -L "$path" ]] || die "$path became a symlink during bootstrap; aborting"
+      chmod "$mode" "$path"
+    }
     act "create $path ($owner:$group $mode)" mk
     return
   fi
@@ -300,7 +324,12 @@ ensure_dir() {  # ensure_dir path owner group mode
     ok "$path ($cur)"
   else
     # shellcheck disable=SC2317
-    fixperm() { chown "$owner:$group" "$path"; chmod "$mode" "$path"; }
+    fixperm() {
+      [[ ! -L "$path" ]] || die "$path became a symlink during bootstrap; aborting"
+      chown -h "$owner:$group" "$path"
+      [[ ! -L "$path" ]] || die "$path became a symlink during bootstrap; aborting"
+      chmod "$mode" "$path"
+    }
     act "fix $path ($cur -> $owner:$group $mode)" fixperm
   fi
 }
@@ -369,15 +398,17 @@ step_sudoers() {
   if ! grep -Eq '^[#@]includedir[[:space:]]+/etc/sudoers.d' /etc/sudoers 2>/dev/null; then
     fail "/etc/sudoers does not include /etc/sudoers.d; the operator rules would not apply"
   fi
-  local tmp
-  tmp="$(mktemp)"
+  # Global + EXIT trap: the temp copy is removed on every exit path (success, die, set -e abort).
+  SUDOERS_TMP="$(mktemp)"
+  trap 'rm -f -- "${SUDOERS_TMP:-}"' EXIT
+  local tmp="$SUDOERS_TMP"
   # Validate a private copy first: a broken file in /etc/sudoers.d can lock out sudo.
   cp "$src" "$tmp"
   chmod 0440 "$tmp"
   if [[ "$MODE" == apply ]]; then
-    visudo -cf "$tmp" >/dev/null || { rm -f -- "$tmp"; die "sudoers template failed visudo -cf; nothing installed"; }
+    visudo -cf "$tmp" >/dev/null || die "sudoers template failed visudo -cf; nothing installed"
   elif command -v visudo >/dev/null 2>&1 && ! visudo -cf "$tmp" >/dev/null 2>&1; then
-    rm -f -- "$tmp"; die "sudoers template fails visudo -cf"
+    die "sudoers template fails visudo -cf"
   fi
   if cmp -s "$tmp" "$dst" && [[ "$(stat -c '%U:%G %a' "$dst")" == "root:root 440" ]]; then
     ok "sudoers $dst up to date"
@@ -392,6 +423,7 @@ step_sudoers() {
     act "install $dst (0440 root:root, visudo-validated)" inst
   fi
   rm -f -- "$tmp"
+  SUDOERS_TMP=""
 }
 
 # ---------------------------------------------------------------- 8. env files

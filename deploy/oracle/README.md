@@ -11,7 +11,7 @@ Preparation only. Nothing in here has been run against any server. Full instruct
 | `deploy.sh` | As `sportlens-deploy`. `fetch`, `build`, `activate`, `seed`, `rollback`, `list`, `prune`, `status`. |
 | `healthcheck.sh` | Local acceptance probe (`--local`, `--external`). Also run every 5 min by a timer. |
 | `backup.sh` | Daily sqlite `.backup` + media tar + checksums; `--restore-test`. |
-| `proxy-enable.sh` | Public release only. Refuses to run without `/etc/sportlens/PUBLIC_RELEASE_APPROVED`. |
+| `proxy-enable.sh` | Public release only. Runs as root: run it ONLY from the root/admin-owned copy of the package (same trust check as bootstrap), never from `~/oracle` or `/srv/sportlens/app/**`. Refuses to run without `/etc/sportlens/PUBLIC_RELEASE_APPROVED`. |
 | `versions.env` | Pinned Node version + sha256 (arm64). |
 | `systemd/` | api, web, seed, backup(+timer), health(+timer) units, sandboxed. |
 | `sudoers/sportlens-deploy` | Exact-command sudo rules for the operator account. No shell. |
@@ -23,7 +23,7 @@ Preparation only. Nothing in here has been run against any server. Full instruct
 
 ## Order of operations
 
-1. Bootstrap (root), **from an admin- or root-owned copy of this directory, never from `/srv/sportlens/app/**`**: `./bootstrap.sh --check`, then `--apply`. APT packages: `ca-certificates curl git python3.12 python3.12-venv sqlite3 openssl fonts-dejavu-core iproute2 xz-utils sudo openssh-client`.
+1. Bootstrap (root), **from an admin- or root-owned copy of this directory, never from `/srv/sportlens/app/**`**: `./bootstrap.sh --check`, then `--apply`. APT packages: `ca-certificates curl git python3.12 python3.12-venv sqlite3 openssl fonts-dejavu-core iproute2 xz-utils sudo openssh-client python3`.
 2. Charlé/Hermes installs the `sportlens-deploy` public key; remove the bootstrap key afterwards.
 3. `deploy.sh fetch` backend and frontend by full 40-hex SHA (git bundle recommended).
 4. `deploy.sh build <backend-sha> <frontend-sha> --tunnel-test`.

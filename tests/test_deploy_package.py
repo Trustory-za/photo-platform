@@ -150,7 +150,7 @@ def test_bootstrap_apt_list_and_lock_timeout():
     text = (ORACLE / "bootstrap.sh").read_text()
     pkgs = re.search(r"APT_PACKAGES=\(([^)]*)\)", text, re.S).group(1).split()
     assert "python3-pip" not in pkgs
-    assert {"openssh-client", "python3.12", "python3.12-venv", "git", "sqlite3"} <= set(pkgs)
+    assert {"openssh-client", "python3.12", "python3.12-venv", "git", "sqlite3", "python3"} <= set(pkgs)
     apt_lines = [ln for ln in live(text).splitlines() if "apt-get" in ln]
     assert apt_lines and all("DPkg::Lock::Timeout=300" in ln for ln in apt_lines)
 
@@ -172,19 +172,102 @@ def test_bootstrap_directory_layout_and_trust_model():
     assert 'chmod "$mode" "$path"' in text  # setgid is applied explicitly after install -d
 
 
-def test_bootstrap_refuses_untrusted_package_dir(tmp_path):
-    """--check from a world-writable copy must refuse before doing anything else."""
+def _copy_pkg(tmp_path: Path) -> Path:
+    """A copy of the package with go-w stripped, like the runbook's `chmod -R go-w` after scp."""
     pkg = tmp_path / "pkg"
     shutil.copytree(ORACLE, pkg, ignore=shutil.ignore_patterns("__pycache__"))
-    pkg.chmod(0o777)
-    res = run([pkg / "bootstrap.sh", "--check"], tmp_path)
+    subprocess.run(["chmod", "-R", "go-w", str(pkg)], check=True)
+    return pkg
+
+
+@pytest.mark.parametrize("script,args", [("bootstrap.sh", ["--check"]),
+                                         ("proxy-enable.sh", ["--web-host", "w.example.org", "--api-host", "a.example.org"])])
+def test_root_scripts_refuse_untrusted_package_dir(tmp_path, script, args):
+    """From a world/group-writable copy the script must refuse before doing anything else, and the
+    message must name the package directory itself (tmp's parent /tmp is 1777, so a generic
+    'writable' match would pass vacuously)."""
+    pkg = _copy_pkg(tmp_path)
+    real = str(pkg.resolve())
+    for mode, label in ((0o777, "world"), (0o775, "group")):
+        pkg.chmod(mode)
+        res = run([pkg / script, *args], tmp_path)
+        assert res.returncode != 0, label
+        assert f"{real} is group- or world-writable" in res.stderr, (label, res.stderr)
+        assert "refuses to run" in res.stderr
+        assert "approved" not in res.stderr   # refused before the approval gate
+
+
+@pytest.mark.parametrize("script,args", [("bootstrap.sh", ["--check"]),
+                                         ("proxy-enable.sh", ["--web-host", "w.example.org", "--api-host", "a.example.org"])])
+def test_root_scripts_refuse_writable_file_inside_package(tmp_path, script, args):
+    pkg = _copy_pkg(tmp_path)
+    victim = (pkg / "caddy" / "Caddyfile.template") if script == "proxy-enable.sh" else (pkg / "systemd" / sorted(
+        p.name for p in (pkg / "systemd").iterdir())[0])
+    victim.chmod(0o666)
+    res = run([pkg / script, *args], tmp_path)
     assert res.returncode != 0
-    assert "writable" in res.stderr
+    assert str(victim.resolve()) in res.stderr, res.stderr
     assert "refuses to run" in res.stderr
-    # Same refusal when only the group bit is set.
-    pkg.chmod(0o775)
-    res = run([pkg / "bootstrap.sh", "--check"], tmp_path)
-    assert res.returncode != 0 and "writable" in res.stderr
+
+
+def test_proxy_enable_trust_check_is_inline_and_first():
+    text = live((ORACLE / "proxy-enable.sh").read_text())
+    assert "check_trusted_path() {" in text and "pwd -P" in text and "SUDO_UID" in text
+    assert "sportlens-deploy" in text and "-perm /022" in text
+    for line in text.splitlines():
+        assert not re.match(r"\s*(source|\.)\s", line), line   # no helper file is loaded
+    call = text.index("\ncheck_trusted_path\n")
+    assert text.index("-h|--help") < call < text.index('[[ -f "$APPROVAL" ]]')
+    assert call < text.index("caddy validate --config")
+    assert '! -L "$TEMPLATE"' in text
+
+
+def _parse_versions_snippet() -> str:
+    text = (ORACLE / "bootstrap.sh").read_text()
+    req = re.search(r"(?ms)^require_regular\(\) \{.*?^\}\n", text).group(0)
+    start = text.index('NODE_VERSION="" NODE_ARCH_SHA256_ARM64=""')
+    end = text.index("\nparse_versions\n", start) + 1
+    return ('die() { echo "FAIL $1" >&2; exit 1; }\n' + req + text[start:end]
+            + 'parse_versions\necho "OK $NODE_VERSION $NODE_ARCH_SHA256_ARM64"\n')
+
+
+def _run_parse(tmp_path: Path, content: bytes):
+    d = tmp_path / "pv"
+    d.mkdir(exist_ok=True)
+    (d / "versions.env").write_bytes(content)
+    return subprocess.run(["bash", "-c", _parse_versions_snippet()], cwd=d, capture_output=True, text=True,
+                          env={"PATH": os.environ["PATH"], "SCRIPT_DIR": str(d)}, timeout=30, check=False), d
+
+
+GOOD_SHA = "a" * 64
+
+
+def test_parse_versions_accepts_valid_file(tmp_path):
+    res, _ = _run_parse(tmp_path, f"# comment\n\nNODE_VERSION=22.24.0\nNODE_ARCH_SHA256_ARM64={GOOD_SHA}\n".encode())
+    assert res.returncode == 0, res.stderr
+    assert f"OK 22.24.0 {GOOD_SHA}" in res.stdout
+    # the real file shipped in the package is accepted too
+    real = (ORACLE / "versions.env").read_bytes()
+    res, _ = _run_parse(tmp_path, real)
+    assert res.returncode == 0, res.stderr
+
+
+@pytest.mark.parametrize("label,content", [
+    ("unknown key", f"NODE_VERSION=22.24.0\nEVIL=1\nNODE_ARCH_SHA256_ARM64={GOOD_SHA}\n"),
+    ("crlf", f"NODE_VERSION=22.24.0\r\nNODE_ARCH_SHA256_ARM64={GOOD_SHA}\r\n"),
+    ("short sha", "NODE_VERSION=22.24.0\nNODE_ARCH_SHA256_ARM64=" + "a" * 63 + "\n"),
+    ("uppercase sha", "NODE_VERSION=22.24.0\nNODE_ARCH_SHA256_ARM64=" + "A" * 64 + "\n"),
+    ("bad version", f"NODE_VERSION=22.24\nNODE_ARCH_SHA256_ARM64={GOOD_SHA}\n"),
+    ("missing key", "NODE_VERSION=22.24.0\n"),
+    ("command substitution", f"NODE_VERSION=$(touch PWNED)\nNODE_ARCH_SHA256_ARM64={GOOD_SHA}\n"),
+    ("backtick", f"NODE_VERSION=22.24.0\nNODE_ARCH_SHA256_ARM64=`touch PWNED`\n"),
+    ("export prefix", f"export NODE_VERSION=22.24.0\nNODE_ARCH_SHA256_ARM64={GOOD_SHA}\n"),
+])
+def test_parse_versions_rejects_and_never_executes(tmp_path, label, content):
+    res, d = _run_parse(tmp_path, content.encode())
+    assert res.returncode != 0, label
+    assert "OK " not in res.stdout, label
+    assert not (d / "PWNED").exists(), f"{label}: payload was executed"
 
 
 def test_bootstrap_rejects_bad_versions_env_and_symlinks(tmp_path):
@@ -525,11 +608,14 @@ def test_remote_url_validation(tmp_path):
         assert res.returncode != 0 and "remote URL" in res.stderr, url
 
 
-def test_proxy_enable_refuses_without_approval(tmp_path):
+def test_proxy_enable_refuses_from_untrusted_dir_or_without_approval(tmp_path):
+    """The trust check runs first. Wherever the checkout lives, the script must refuse to proceed
+    (either 'refuses to run' for an untrusted path, or 'not approved' when the path is trusted)."""
     if Path("/etc/sportlens/PUBLIC_RELEASE_APPROVED").exists():
         pytest.skip("approval file exists on this machine")
     res = run([ORACLE / "proxy-enable.sh", "--web-host", "w.example.org", "--api-host", "a.example.org"], tmp_path)
-    assert res.returncode != 0 and "not approved" in res.stderr
+    assert res.returncode != 0
+    assert "refuses to run" in res.stderr or "not approved" in res.stderr
 
 
 # ---------------------------------------------------------------- backup.sh behaviour
@@ -574,6 +660,24 @@ def test_backup_modes_are_group_readable(tmp_path):
         assert stat.S_IMODE(p.stat().st_mode) == want, p
     sums = (stamp / "SHA256SUMS").read_text()
     assert "t1/demo.db" in sums and "t1/media.tar" in sums
+
+
+def test_backup_work_is_global_so_exit_trap_can_clean_up():
+    text = live((ORACLE / "backup.sh").read_text())
+    assert not re.search(r"\blocal\b[^\n]*\bwork\b", text), "work must not be local (EXIT trap cannot see it)"
+    assert re.search(r"(?m)^work=\"\"", text)
+
+
+def test_backup_failure_leaves_no_incomplete_dir(tmp_path):
+    stub = tmp_path / "stubbin"; stub.mkdir()
+    (stub / "sqlite3").write_text("#!/bin/sh\nexit 1\n"); (stub / "sqlite3").chmod(0o755)
+    data, bk = tmp_path / "data", tmp_path / "backup"
+    (data / "t1" / "media").mkdir(parents=True); bk.mkdir()
+    (data / "t1" / "demo.db").write_bytes(b"not really a db")
+    res = run([ORACLE / "backup.sh"], tmp_path, PATH=f"{stub}:{os.environ['PATH']}",
+              DEMO_DATA_DIR=str(data), SPORTLENS_BACKUP_DIR=str(bk))
+    assert res.returncode != 0
+    assert list(bk.iterdir()) == [], [p.name for p in bk.iterdir()]
 
 
 # ---------------------------------------------------------------- docs

@@ -49,6 +49,7 @@ list_tenants() {  # tenant dirs that hold a regular demo.db (never follows symli
   done
 }
 
+work=""   # global on purpose, see the EXIT trap in do_backup
 do_backup() {
   local dry="$1"
   command -v sqlite3 >/dev/null || die "sqlite3 not installed"
@@ -69,7 +70,7 @@ do_backup() {
   mapfile -t tenants < <(list_tenants)
   ((${#tenants[@]} > 0)) || die "tenant directories exist but none has a regular demo.db under $DATA_DIR"
 
-  local stamp work final
+  local stamp final
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
   work="$BACKUP_DIR/.incomplete-$stamp-$$"
   final="$BACKUP_DIR/$stamp"
@@ -81,8 +82,9 @@ do_backup() {
   # Written under a dot-name and renamed at the end, so a half-written backup can never
   # match the retention pattern or be mistaken for a good one.
   mkdir "$work"
-  # ${work:-}: the trap must stay safe if it ever fires outside this function (set -u).
-  trap 'if [[ -n "${work:-}" ]]; then rm -rf -- "$work"; fi' EXIT
+  # `work` is a GLOBAL (declared above do_backup): the EXIT trap runs after `set -e` has aborted
+  # the function, when a `local` would already be gone.
+  trap 'if [[ -n "$work" ]]; then rm -rf -- "$work"; fi' EXIT
 
   local t
   for t in "${tenants[@]}"; do
@@ -105,6 +107,7 @@ do_backup() {
   find "$work" -type d -exec chmod 0750 {} +
   find "$work" -type f -exec chmod 0640 {} +
   mv -T "$work" "$final"
+  work=""
   trap - EXIT
   log "OK backup $final"
   prune_old
