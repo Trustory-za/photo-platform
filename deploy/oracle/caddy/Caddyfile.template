@@ -4,8 +4,9 @@
 # and the API paths /demo/* collide with the frontend's own /demo/* pages.
 # Ports 80/443 must ALSO be opened in the OCI network security group (not done here).
 {
-	# No remote admin API.
-	admin off
+	# Admin API on a root-only unix socket (not TCP) so `systemctl reload caddy` works.
+	# /run/caddy must exist and be owned by the caddy user (check the packaged unit; unverified).
+	admin unix//run/caddy/admin.sock
 }
 
 # ---- Frontend --------------------------------------------------------------
@@ -35,8 +36,11 @@
 	@badmethod not method GET HEAD OPTIONS
 	respond @badmethod 405
 
-	# Readiness, API docs and the operator surface are never public.
-	@blocked path /ready /docs /redoc /openapi.json /demo/*/operator /demo/*/operator/*
+	# Readiness, API docs and the operator surface are never public. A regexp (not `path` globs)
+	# so repeated leading slashes (//demo/x/operator/..), trailing paths (/docs/, /ready/) and
+	# mixed case cannot slip past; Caddy matches the decoded path, so /%6Fperator is caught too.
+	# Syntax: path_regexp <name> <pattern>; the first token is the capture name, not the pattern.
+	@blocked path_regexp blocked (?i)^/+(ready|docs|redoc|openapi\.json)(/|$)|^/+demo/[^/]+/operator(/|$)
 	respond @blocked 404
 
 	request_body {

@@ -16,7 +16,7 @@ against the lock hash without executing any build code.
 - `pyftpdlib` 2.2.0 has no wheel at all: it is built from the hash-pinned sdist (pure Python) using the pinned setuptools/wheel and `--no-build-isolation`
   (see `deploy/oracle/deploy.sh`). It is used by the production FTP service only, not by the demo app.
 - NOT PROVEN: that these wheels run correctly on real aarch64. Downloading is not executing. The acceptance tests in `DEPLOYMENT_RUNBOOK.md` section 6 must pass on the real VM.
-- Same locks were installed with `--require-hashes` into a fresh Python 3.12.3 venv on x86_64 and the backend suite passed (234 tests); see the branch report.
+- Same locks were installed with `--require-hashes` into a fresh Python 3.12.3 venv on x86_64 and the backend suite passed (see `LOCKFILE_AUDIT.md`).
 
 ## Backend (Python)
 

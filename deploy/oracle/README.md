@@ -7,7 +7,7 @@ Preparation only. Nothing in here has been run against any server. Full instruct
 
 | Path | What it is |
 |---|---|
-| `bootstrap.sh` | Root, one-time. `--check` (read-only) / `--apply`. Accounts, dirs, Node, units, sudoers, env files. |
+| `bootstrap.sh` | Root, one-time. `--check` (read-only) / `--apply`. Accounts, dirs, Node, units, sudoers, env files. Refuses to run from a directory (or parent) that is not root/admin-owned and non-writable by others. |
 | `deploy.sh` | As `sportlens-deploy`. `fetch`, `build`, `activate`, `seed`, `rollback`, `list`, `prune`, `status`. |
 | `healthcheck.sh` | Local acceptance probe (`--local`, `--external`). Also run every 5 min by a timer. |
 | `backup.sh` | Daily sqlite `.backup` + media tar + checksums; `--restore-test`. |
@@ -23,7 +23,7 @@ Preparation only. Nothing in here has been run against any server. Full instruct
 
 ## Order of operations
 
-1. Bootstrap (root): `./bootstrap.sh --check`, then `--apply`.
+1. Bootstrap (root), **from an admin- or root-owned copy of this directory, never from `/srv/sportlens/app/**`**: `./bootstrap.sh --check`, then `--apply`. APT packages: `ca-certificates curl git python3.12 python3.12-venv sqlite3 openssl fonts-dejavu-core iproute2 xz-utils sudo openssh-client`.
 2. Charlé/Hermes installs the `sportlens-deploy` public key; remove the bootstrap key afterwards.
 3. `deploy.sh fetch` backend and frontend by full 40-hex SHA (git bundle recommended).
 4. `deploy.sh build <backend-sha> <frontend-sha> --tunnel-test`.
@@ -36,7 +36,13 @@ Preparation only. Nothing in here has been run against any server. Full instruct
 
 - Services bind to `127.0.0.1` only; ports 80/443 stay closed; Caddy is not installed.
 - Only full commit SHAs can be deployed; builds use hash-pinned lock files.
-- `activate` rolls back automatically if the health check fails within 60 s.
+- `activate` takes a backup first when a release is already live (and aborts if it fails), then rolls back the **code** automatically if the health check fails within 60 s. Data is never rolled back; restore it from a backup (runbook section 7).
 - A `--tunnel-test` release is refused as soon as `/etc/sportlens/PUBLIC_RELEASE_APPROVED` exists.
 - Operator mode (`DEMO_OPERATOR_KEY`) is off unless an admin sets a key on the VM.
 - `sportlens-deploy` has no shell-capable sudo; see `sudoers/sportlens-deploy`.
+
+## Layout and trust model
+
+`/srv/sportlens` is `root:root` 0755. Below it: `app/` (`sportlens-deploy:sportlens-app` 0755: `releases/`, `src/`, and the `current`/`previous` symlinks; the only deploy-writable tree), `data/` (`sportlens-api` 0750) and `backup/` (`sportlens-api:sportlens-deploy` 2750, setgid, so the operator can read and copy backups).
+
+**`sportlens-deploy` is effectively trusted with the privileges of `sportlens-api` and `sportlens-web`.** It controls the code that systemd runs as those accounts and may start the seed and backup and restart the services through sudo, so that code can read `/etc/sportlens/api.env` (including the operator key when set) and the data directory. It cannot become root: the sudoers file is exact-match (`!setenv`, `use_pty`, no wildcards) and the units have `NoNewPrivileges` and empty capability sets. The operator key therefore protects against the public, not against the deploy account. Details: runbook section 0 ("Trust model").

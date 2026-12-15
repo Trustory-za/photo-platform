@@ -3,14 +3,14 @@
 # It only talks to 127.0.0.1 and never calls out.
 [Unit]
 Description=SportLens demo local health probe
-ConditionPathExists=/srv/sportlens/current/backend/deploy/oracle/healthcheck.sh
+ConditionPathExists=/srv/sportlens/app/current/backend/deploy/oracle/healthcheck.sh
 
 [Service]
 Type=oneshot
 DynamicUser=yes
 # Read access to the release tree so the script can be executed.
 SupplementaryGroups=sportlens-app
-ExecStart=/srv/sportlens/current/backend/deploy/oracle/healthcheck.sh --local
+ExecStart=/srv/sportlens/app/current/backend/deploy/oracle/healthcheck.sh --local
 TimeoutStartSec=120
 
 NoNewPrivileges=yes
@@ -18,7 +18,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-ReadOnlyPaths=/srv/sportlens
+ReadOnlyPaths=/srv/sportlens/app
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes

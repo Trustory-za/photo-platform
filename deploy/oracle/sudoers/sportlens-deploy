@@ -5,8 +5,9 @@
 # command lines below, nothing else: no wildcards, no ALL command, no extra arguments.
 # Each line is an exact match, so `systemctl restart sportlens-demo-api.service foo` is denied.
 
-Defaults:sportlens-deploy !requiretty
 Defaults:sportlens-deploy env_reset
+Defaults:sportlens-deploy !setenv
+Defaults:sportlens-deploy use_pty
 Defaults:sportlens-deploy secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
 
 Cmnd_Alias SPORTLENS_RESTART = \

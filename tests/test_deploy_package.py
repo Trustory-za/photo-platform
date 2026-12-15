@@ -1,7 +1,8 @@
 """Static + dry checks for deploy/oracle (no network, no root, stdlib only).
 
 Nothing here talks to systemd, sudo or a server; scripts that are executed are only run
-with --help / no args / a refused argument, inside tmp_path.
+with --help / no args / a refused argument, or (backup.sh only) against throwaway data in
+tmp_path.
 """
 
 from __future__ import annotations
@@ -9,8 +10,11 @@ from __future__ import annotations
 import importlib.util
 import os
 import re
+import shutil
+import sqlite3
 import stat
 import subprocess
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -84,6 +88,14 @@ def test_txt_pins_are_in_matching_lock(txt, lock):
         assert locked[name][0] == ver, f"{name}: {txt} says {ver}, {lock} says {locked[name][0]}"
 
 
+@pytest.mark.parametrize("lock", LOCKS)
+def test_locks_have_no_local_path_leaks(lock):
+    """`# via` provenance comments must not leak a local path or scratch directory."""
+    text = (REPO / lock).read_text()
+    assert "/home/" not in text, f"{lock} leaks a /home/ path"
+    assert "scratch" not in text, f"{lock} leaks a scratch path"
+
+
 # ---------------------------------------------------------------- (b) shell scripts
 SECRET_PATTERNS = [
     re.compile(r"BEGIN .* PRIVATE KEY"),
@@ -112,6 +124,75 @@ def test_script_hygiene(script):
     for pat in SECRET_PATTERNS:
         assert not pat.search(text), f"{script.name} matches secret pattern {pat.pattern}"
     assert "stripe" not in text.lower()
+
+
+def test_no_return_traps_anywhere():
+    """A RETURN trap is global in bash: it fires again for the caller (with locals gone, which
+    aborts under `set -u`). Use a subshell with its own EXIT trap instead."""
+    for script in SCRIPTS:
+        for n, line in enumerate(script.read_text().splitlines(), 1):
+            assert not re.search(r"trap .* RETURN", line), f"{script.name}:{n}: {line.strip()}"
+
+
+def live(text: str) -> str:
+    return re.sub(r"(?m)^\s*#.*$", "", text)
+
+
+def test_bootstrap_never_sources_versions_env():
+    text = live((ORACLE / "bootstrap.sh").read_text())
+    for line in text.splitlines():
+        assert not re.match(r"\s*(source|\.)\s+.*versions\.env", line), line
+    assert "NODE_ARCH_SHA256_ARM64" in text and r"^[A-Z0-9_]+=[A-Za-z0-9._-]+$" in text
+    assert "^[0-9a-f]{64}$" in text
+
+
+def test_bootstrap_apt_list_and_lock_timeout():
+    text = (ORACLE / "bootstrap.sh").read_text()
+    pkgs = re.search(r"APT_PACKAGES=\(([^)]*)\)", text, re.S).group(1).split()
+    assert "python3-pip" not in pkgs
+    assert {"openssh-client", "python3.12", "python3.12-venv", "git", "sqlite3"} <= set(pkgs)
+    apt_lines = [ln for ln in live(text).splitlines() if "apt-get" in ln]
+    assert apt_lines and all("DPkg::Lock::Timeout=300" in ln for ln in apt_lines)
+
+
+def test_bootstrap_directory_layout_and_trust_model():
+    text = (ORACLE / "bootstrap.sh").read_text()
+    dirs = {m.group(1): m.group(2).split() for m in
+            re.finditer(r"^\s*ensure_dir (/\S+)\s+(.*)$", live(text), re.M)}
+    assert dirs["/srv/sportlens"] == ["root", "root", "0755"]
+    assert dirs["/srv/sportlens/app"] == ["sportlens-deploy", "sportlens-app", "0755"]
+    assert dirs["/srv/sportlens/app/releases"][0] == "sportlens-deploy"
+    assert dirs["/srv/sportlens/app/src"][0] == "sportlens-deploy"
+    assert dirs["/srv/sportlens/data"] == ["sportlens-api", "sportlens-api", "0750"]
+    # backups: group sportlens-deploy + setgid so the operator can read them; NOT sportlens-app.
+    assert dirs["/srv/sportlens/backup"] == ["sportlens-api", "sportlens-deploy", "2750"]
+    for path, (owner, _g, _m) in dirs.items():
+        if path in ("/srv/sportlens/data", "/srv/sportlens/backup"):
+            assert owner != "sportlens-deploy"
+    assert 'chmod "$mode" "$path"' in text  # setgid is applied explicitly after install -d
+
+
+def test_bootstrap_refuses_untrusted_package_dir(tmp_path):
+    """--check from a world-writable copy must refuse before doing anything else."""
+    pkg = tmp_path / "pkg"
+    shutil.copytree(ORACLE, pkg, ignore=shutil.ignore_patterns("__pycache__"))
+    pkg.chmod(0o777)
+    res = run([pkg / "bootstrap.sh", "--check"], tmp_path)
+    assert res.returncode != 0
+    assert "writable" in res.stderr
+    assert "refuses to run" in res.stderr
+    # Same refusal when only the group bit is set.
+    pkg.chmod(0o775)
+    res = run([pkg / "bootstrap.sh", "--check"], tmp_path)
+    assert res.returncode != 0 and "writable" in res.stderr
+
+
+def test_bootstrap_rejects_bad_versions_env_and_symlinks(tmp_path):
+    """Both are only reachable from a trusted dir; assert the guards exist in the source."""
+    text = live((ORACLE / "bootstrap.sh").read_text())
+    assert "require_regular" in text and "-L " in text
+    assert text.index("check_trusted_path\n") < text.index("parse_versions\n")
+    assert text.index("check_trusted_path\n") < text.index("step_platform\n")
 
 
 # ---------------------------------------------------------------- (c) systemd units
@@ -154,7 +235,7 @@ def test_long_running_units(name, user, port, envfile):
     assert re.search(r"(--host|-H) 127\.0\.0\.1\b", exec_start)
     assert re.search(rf"(--port|-p) {port}\b", exec_start)
     assert f"EnvironmentFile={envfile}" in text
-    assert "ReadOnlyPaths=/srv/sportlens" in text
+    assert "ReadOnlyPaths=/srv/sportlens/app\n" in text
     assert "Restart=on-failure" in text
 
 
@@ -171,6 +252,35 @@ def test_web_unit_is_read_only():
     text = unit("sportlens-demo-web.service")
     assert "ReadWritePaths" not in re.sub(r"(?m)^#.*$", "", text)
     assert "DEMO_ALLOW_LOCAL" not in re.sub(r"(?m)^#.*$", "", text)
+
+
+@pytest.mark.parametrize("name", ALL_SERVICES)
+def test_units_use_the_root_owned_layout(name):
+    text = live(unit(name))
+    assert not re.search(r"/srv/sportlens/(current|previous|releases|src)\b", text), name
+    assert "ReadOnlyPaths=/srv/sportlens\n" not in text
+    for rw in re.findall(r"^ReadWritePaths=(.*)$", text, re.M):
+        for path in rw.split():
+            assert path in ("/srv/sportlens/data", "/srv/sportlens/backup"), (name, path)
+
+
+def test_condition_path_exists_only_where_a_skip_is_harmless():
+    for n in ("sportlens-demo-api.service", "sportlens-demo-web.service", "sportlens-demo-health.service"):
+        assert re.search(r"^ConditionPathExists=/srv/sportlens/app/current/", unit(n), re.M), n
+    for n in ("sportlens-demo-seed.service", "sportlens-demo-backup.service"):
+        assert "ConditionPathExists" not in live(unit(n)), f"{n}: a silent skip would hide failures"
+
+
+def test_procsubset_is_dropped_only_from_the_web_unit():
+    assert "ProcSubset" not in live(unit("sportlens-demo-web.service"))
+    assert "ProcSubset=pid" in unit("sportlens-demo-api.service")
+
+
+def test_backup_unit_umask_lets_the_operator_group_read():
+    text = unit("sportlens-demo-backup.service")
+    assert re.search(r"^UMask=0027$", text, re.M)
+    assert "ReadWritePaths=/srv/sportlens/backup /srv/sportlens/data" in text
+    assert "umask 027" in (ORACLE / "backup.sh").read_text()
 
 
 def test_no_secrets_in_units():
@@ -231,28 +341,90 @@ def test_sudoers_units_exist_and_forms_are_exact():
                     r"|/usr/bin/journalctl -u sportlens-demo-[a-z]+\.service --no-pager -n 100", c), c
 
 
+def sudoers_commands() -> set[str]:
+    out = set()
+    for ln in sudoers_rules():
+        if ln.startswith("Cmnd_Alias"):
+            out |= {c.strip() for c in ln.split("=", 1)[1].split(",")}
+    return out
+
+
+def test_sudoers_defaults():
+    defaults = [ln for ln in sudoers_rules() if ln.startswith("Defaults")]
+    joined = "\n".join(defaults)
+    assert "Defaults:sportlens-deploy !setenv" in defaults
+    assert "Defaults:sportlens-deploy use_pty" in defaults
+    assert "Defaults:sportlens-deploy env_reset" in defaults
+    assert "requiretty" not in joined
+
+
 def test_deploy_script_only_uses_allowed_sudo_forms():
-    """Every systemctl/journalctl verb deploy.sh issues has an exact sudoers line."""
-    rules = "\n".join(sudoers_rules())
+    """Every `sc <verb> <unit> [--no-pager]` and journalctl call form in deploy.sh must have an
+    exactly matching line in the sudoers file (expected strings are built from deploy.sh)."""
     deploy = (ORACLE / "deploy.sh").read_text()
-    for verb in re.findall(r'\bsc (restart|start|stop|status) ', deploy):
-        assert f"/usr/bin/systemctl {verb} " in rules
-    assert '-u "$SEED_UNIT" --no-pager -n 100' in deploy
-    assert "-u sportlens-demo-seed.service --no-pager -n 100" in rules
+    code = live(deploy)
+    consts = dict(re.findall(r'^([A-Z_]+_UNIT)="([^"]+)"$', code, re.M))
+    assert {"API_UNIT", "WEB_UNIT", "SEED_UNIT", "BACKUP_UNIT"} <= set(consts)
+    loops = {m.group(1): m.group(2).split() for m in re.finditer(r"for (\w+) in ([^;]+); do", code)}
+
+    def resolve(tok: str) -> list[str]:
+        tok = tok.strip('"')
+        if tok.startswith("$"):
+            name = tok.lstrip("${").rstrip("}")
+            if name in consts:
+                return [consts[name]]
+            if name in loops:
+                return [x for t in loops[name] for x in resolve(t)]
+            raise AssertionError(f"unresolved variable in a sudo call form: {tok}")
+        return [tok]
+
+    allowed = sudoers_commands()
+    expected: set[str] = set()
+    calls = re.findall(r'\bsc (restart|start|stop|status) ("?\$?\{?\w[\w.-]*\}?"?)( --no-pager)?', code)
+    assert {c[0] for c in calls} == {"restart", "start", "stop", "status"}
+    for verb, unit_tok, nopager in calls:
+        for u in resolve(unit_tok):
+            if verb == "status":
+                assert nopager, f"sc status {u} must pass --no-pager"
+                expected.add(f"/usr/bin/systemctl status {u} --no-pager")
+            else:
+                assert not nopager
+                expected.add(f"/usr/bin/systemctl {verb} {u}")
+    jcalls = re.findall(r'"\$\{JOURNALCTL_CMD\[@\]\}" -u "\$(\w+)" --no-pager -n 100', code)
+    assert jcalls
+    for tok in jcalls:
+        expected.add(f"/usr/bin/journalctl -u {consts[tok]} --no-pager -n 100")
+    assert "/usr/bin/systemctl start sportlens-demo-backup.service" in expected  # pre-activate backup
+    missing = expected - allowed
+    assert not missing, f"deploy.sh uses forms with no exact sudoers line: {sorted(missing)}"
+    # The sudo prefix itself must be the exact-path, non-interactive form.
+    assert 'SYSTEMCTL="${SPORTLENS_SYSTEMCTL:-sudo -n /usr/bin/systemctl}"' in deploy
+    assert 'JOURNALCTL="${SPORTLENS_JOURNALCTL:-sudo -n /usr/bin/journalctl}"' in deploy
 
 
 # ---------------------------------------------------------------- (e) Caddy
 def test_caddyfile_template():
     text = (ORACLE / "caddy" / "Caddyfile.template").read_text()
-    assert "/ready" in text and "/docs" in text and "/redoc" in text and "/openapi.json" in text
-    assert "/demo/*/operator/*" in text
+    assert all(w in text for w in ("ready", "docs", "redoc", "openapi"))
     assert "respond @blocked 404" in text
+    live_text = live(text)
+    assert "admin unix//run/caddy/admin.sock" in live_text and "admin off" not in live_text
+    m = re.search(r"^\s*@blocked path_regexp blocked (\S+)$", live_text, re.M)
+    assert m, "blocked matcher must be `path_regexp <name> <pattern>`"
+    pattern = re.compile(m.group(1))
+    for bad in ("/ready", "/ready/", "/docs", "/docs/", "/Docs/", "/redoc", "/openapi.json", "//ready",
+                "/demo/x/operator", "/demo/x/operator/photos", "//demo/x/operator/photos",
+                "/DEMO/x/operator/photos", urllib.parse.unquote("/demo/x/%6Fperator/photos")):
+        assert pattern.search(bad), f"{bad} must be blocked"
+    for good in ("/health", "/demo/tenants", "/demo/x/events", "/demo/x/photos/1/preview",
+                 "/demo/x/operatorial", "/readyz", "/documents"):
+        assert not pattern.search(good), f"{good} must stay reachable"
     assert "{$WEB_HOST}" in text and "{$API_HOST}" in text
     assert "127.0.0.1:3110" in text and "127.0.0.1:8110" in text
     assert re.search(r"max_size 4KB", text)
     assert "nosniff" in text and "X-Frame-Options DENY" in text
-    live = [ln for ln in text.splitlines() if not ln.strip().startswith("#")]
-    assert not any("Strict-Transport-Security" in ln for ln in live), "HSTS must stay commented out"
+    live_lines = [ln for ln in text.splitlines() if not ln.strip().startswith("#")]
+    assert not any("Strict-Transport-Security" in ln for ln in live_lines), "HSTS must stay commented out"
     assert not re.search(r"\b[a-z0-9-]+\.(com|org|net|io|co\.za|cloud|dev|app)\b", text), "real hostname in template"
 
 
@@ -261,6 +433,23 @@ def test_proxy_enable_is_gated():
     assert "/etc/sportlens/PUBLIC_RELEASE_APPROVED" in text
     assert text.index('[[ -f "$APPROVAL" ]]') < text.index("caddy validate --config")
     assert "proxy-enable" not in re.sub(r"(?m)^\s*#.*$", "", (ORACLE / "bootstrap.sh").read_text())
+
+
+# ---------------------------------------------------------------- deploy.sh build policy
+def test_deploy_build_policy():
+    text = live((ORACLE / "deploy.sh").read_text())
+    assert 'BASE="${SPORTLENS_BASE:-/srv/sportlens/app}"' in text
+    assert "npm ci --ignore-scripts" in text
+    assert "npm prune --omit=dev --ignore-scripts" in text
+    assert not re.search(r"npm ci(?! --ignore-scripts)", text)
+    for var in ("npm_config_userconfig", "npm_config_globalconfig", "npm_config_registry",
+                "PIP_INDEX_URL", "PIP_CONFIG_FILE=/dev/null"):
+        assert var in text, var
+    assert 'NPM_REGISTRY="https://registry.npmjs.org/"' in text
+    assert "package-lock.json has a resolved URL outside" in text
+    assert 'sc start "$BACKUP_UNIT"' in text and "pre-activate backup failed" in text
+    # the pre-activate backup happens BEFORE the current link is switched
+    assert text.index("pre-activate backup failed") < text.index('switch_link "$BASE/current" "$rel"')
 
 
 # ---------------------------------------------------------------- (f) env examples
@@ -341,6 +530,70 @@ def test_proxy_enable_refuses_without_approval(tmp_path):
         pytest.skip("approval file exists on this machine")
     res = run([ORACLE / "proxy-enable.sh", "--web-host", "w.example.org", "--api-host", "a.example.org"], tmp_path)
     assert res.returncode != 0 and "not approved" in res.stderr
+
+
+# ---------------------------------------------------------------- backup.sh behaviour
+needs_sqlite = pytest.mark.skipif(shutil.which("sqlite3") is None, reason="sqlite3 CLI not installed")
+
+
+@needs_sqlite
+def test_backup_with_nothing_seeded_exits_zero(tmp_path):
+    data, bk = tmp_path / "data", tmp_path / "backup"
+    data.mkdir(); bk.mkdir()
+    res = run([ORACLE / "backup.sh"], tmp_path, DEMO_DATA_DIR=str(data), SPORTLENS_BACKUP_DIR=str(bk))
+    assert res.returncode == 0 and "nothing to back up yet" in res.stdout
+    assert list(bk.iterdir()) == []
+
+
+@needs_sqlite
+def test_backup_still_fails_on_missing_unreadable_or_broken_data(tmp_path):
+    bk = tmp_path / "backup"; bk.mkdir()
+    res = run([ORACLE / "backup.sh"], tmp_path, DEMO_DATA_DIR=str(tmp_path / "nope"), SPORTLENS_BACKUP_DIR=str(bk))
+    assert res.returncode != 0
+    data = tmp_path / "data"; (data / "pro-sportlens").mkdir(parents=True)   # tenant dir, no demo.db
+    res = run([ORACLE / "backup.sh"], tmp_path, DEMO_DATA_DIR=str(data), SPORTLENS_BACKUP_DIR=str(bk))
+    assert res.returncode != 0 and "demo.db" in res.stderr
+
+
+@needs_sqlite
+def test_backup_modes_are_group_readable(tmp_path):
+    data, bk = tmp_path / "data", tmp_path / "backup"
+    (data / "t1" / "media").mkdir(parents=True); bk.mkdir()
+    (data / "t1" / "media" / "a.jpg").write_bytes(b"x")
+    con = sqlite3.connect(data / "t1" / "demo.db"); con.execute("create table x(a)"); con.commit(); con.close()
+    old = os.umask(0o077)   # the harsh unit-less default must not leak into the backup
+    try:
+        res = run([ORACLE / "backup.sh"], tmp_path, DEMO_DATA_DIR=str(data), SPORTLENS_BACKUP_DIR=str(bk))
+    finally:
+        os.umask(old)
+    assert res.returncode == 0, res.stderr
+    (stamp,) = [d for d in bk.iterdir() if re.fullmatch(r"\d{8}T\d{6}Z", d.name)]
+    assert stat.S_IMODE(stamp.stat().st_mode) == 0o750
+    for p in stamp.rglob("*"):
+        want = 0o750 if p.is_dir() else 0o640
+        assert stat.S_IMODE(p.stat().st_mode) == want, p
+    sums = (stamp / "SHA256SUMS").read_text()
+    assert "t1/demo.db" in sums and "t1/media.tar" in sums
+
+
+# ---------------------------------------------------------------- docs
+DOCS = REPO / "docs" / "oracle-demo"
+
+
+def test_doc_banners_and_runbook_content():
+    manifest = (DOCS / "ORACLE_DEPLOYMENT_MANIFEST.md").read_text()
+    assert manifest.startswith("> Naming superseded 2026-12-15")
+    assert "DEPLOYMENT_RUNBOOK.md appendix" in manifest.split("\n", 3)[0]
+    assert "HISTORICAL (2026-12-14, Python 3.11)" in (DOCS / "ARM64_DEPENDENCY_REVIEW.md").read_text()
+    gate = (DOCS / "DEPENDENCY_SECURITY_GATE.md").read_text()
+    assert "## Update 2026-12-15" in gate and "LOCKFILE_AUDIT.md" in gate
+    runbook = (DOCS / "DEPLOYMENT_RUNBOOK.md").read_text()
+    assert "<DEPLOY_PREP_SHA>" not in runbook
+    assert "BACKEND_SHA=$(git -C /home/trusty/projects/photo-platform rev-parse feature/oracle-deployment-prep)" in runbook
+    assert "FRONTEND_SHA=0fb14e4b6c2c196e8781e53dc74fab3001c6f099" in runbook
+    for needle in ("Trust model", "Trustory-za/photo-platform-frontend", "Allow write access", "ARM64 execution is **unproven",
+                   "//demo/x/operator/photos", "/demo/x/%6Fperator/photos", "/DEMO/x/operator/photos"):
+        assert needle in runbook, needle
 
 
 # ---------------------------------------------------------------- wheel audit helpers

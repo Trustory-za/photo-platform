@@ -3,7 +3,8 @@
 # never be the only copy, so the operator pulls them off-box (runbook section 7).
 [Unit]
 Description=SportLens demo backup (sqlite .backup + media tar + SHA256SUMS)
-ConditionPathExists=/srv/sportlens/current/backend/deploy/oracle/backup.sh
+# No ConditionPathExists on purpose: a silent skip would hide a missing release and a
+# pre-activate backup that never ran. A missing script must FAIL loudly.
 
 [Service]
 Type=oneshot
@@ -12,7 +13,7 @@ Group=sportlens-api
 SupplementaryGroups=sportlens-app
 WorkingDirectory=/srv/sportlens/backup
 Environment=DEMO_DATA_DIR=/srv/sportlens/data
-ExecStart=/srv/sportlens/current/backend/deploy/oracle/backup.sh
+ExecStart=/srv/sportlens/app/current/backend/deploy/oracle/backup.sh
 TimeoutStartSec=900
 
 NoNewPrivileges=yes
@@ -20,7 +21,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-ReadOnlyPaths=/srv/sportlens
+ReadOnlyPaths=/srv/sportlens/app
 # data/ must be writable only so sqlite can take its read lock / journal files while
 # producing a consistent copy; backup.sh never writes anything there itself.
 ReadWritePaths=/srv/sportlens/backup /srv/sportlens/data

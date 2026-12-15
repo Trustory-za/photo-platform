@@ -1,3 +1,5 @@
+> Naming superseded 2026-12-15: accounts/paths in this manifest (demo, demo-deploy, /srv/demo) are replaced by sportlens-api/sportlens-web/sportlens-deploy and /srv/sportlens; see DEPLOYMENT_RUNBOOK.md appendix. Everything else unchanged.
+
 # Oracle Always Free Deployment Manifest — SportLens Demos (revision 2, remediated)
 
 Status: **PROPOSAL ONLY. NOTHING HAS BEEN CREATED OR EXECUTED.** Every step needs Charlé's separate approval (§15).

@@ -3,6 +3,9 @@
 #   backup.sh                      (as sportlens-api via sportlens-demo-backup.service)
 #   backup.sh --restore-test DIR   (as sportlens-deploy: proves a backup really restores)
 set -euo pipefail
+# Backup dirs end up 0750 and files 0640 (group sportlens-deploy via the setgid backup dir),
+# so the operator can verify, restore-test and copy backups off the box.
+umask 027
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -13,7 +16,9 @@ Usage: backup.sh [--dry-run]
        backup.sh --help
 
   (no args)       For every tenant: sqlite3 ".backup" of demo.db, tar of media/, then
-                  SHA256SUMS, into /srv/sportlens/backup/<UTC-timestamp>/. Keeps the last 7.
+                  SHA256SUMS, into /srv/sportlens/backup/<UTC-timestamp>/ (dirs 0750, files 0640,
+                  group sportlens-deploy). Keeps the last 7. Exits 0 with a message
+                  when no tenant directory exists yet.
   --dry-run       Print what would be backed up; write nothing.
   --restore-test  Verify checksums, restore into a temp dir, start the API from the release
                   on 127.0.0.1:18110, require /ready 200 and compare per-tenant event counts
@@ -50,8 +55,19 @@ do_backup() {
   [[ -d "$DATA_DIR" && ! -L "$DATA_DIR" ]] || die "data dir missing or a symlink: $DATA_DIR"
   [[ -d "$BACKUP_DIR" && ! -L "$BACKUP_DIR" ]] || die "backup dir missing or a symlink: $BACKUP_DIR"
   local tenants
+  [[ -r "$DATA_DIR" && -x "$DATA_DIR" ]] || die "data dir is not readable: $DATA_DIR"
+  # Exit 0 only when the data dir holds no tenant directories AT ALL (nothing seeded yet).
+  # A tenant directory without a usable demo.db is still an error below.
+  local entry has_dirs=0
+  for entry in "$DATA_DIR"/*; do
+    if [[ -d "$entry" ]]; then has_dirs=1; break; fi
+  done
+  if ((has_dirs == 0)); then
+    log "nothing to back up yet: no tenant directories under $DATA_DIR (not seeded)"
+    return 0
+  fi
   mapfile -t tenants < <(list_tenants)
-  ((${#tenants[@]} > 0)) || die "no tenant databases found under $DATA_DIR (run seed first)"
+  ((${#tenants[@]} > 0)) || die "tenant directories exist but none has a regular demo.db under $DATA_DIR"
 
   local stamp work final
   stamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -65,7 +81,8 @@ do_backup() {
   # Written under a dot-name and renamed at the end, so a half-written backup can never
   # match the retention pattern or be mistaken for a good one.
   mkdir "$work"
-  trap 'rm -rf -- "$work"' EXIT
+  # ${work:-}: the trap must stay safe if it ever fires outside this function (set -u).
+  trap 'if [[ -n "${work:-}" ]]; then rm -rf -- "$work"; fi' EXIT
 
   local t
   for t in "${tenants[@]}"; do
@@ -84,7 +101,9 @@ do_backup() {
   local sums
   sums="$(cd "$work" && find . -type f -print0 | sort -z | xargs -0 sha256sum)"
   printf '%s\n' "$sums" > "$work/SHA256SUMS"
-  chmod -R g+rX,o-rwx "$work"
+  # Explicit modes (not just the umask): 0750 dirs, 0640 files; group comes from the setgid dir.
+  find "$work" -type d -exec chmod 0750 {} +
+  find "$work" -type f -exec chmod 0640 {} +
   mv -T "$work" "$final"
   trap - EXIT
   log "OK backup $final"

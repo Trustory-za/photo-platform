@@ -2,17 +2,18 @@
 # through sudo; never enabled. Runs from the ACTIVE release (`current`).
 [Unit]
 Description=SportLens demo seed (synthetic data, idempotent)
-ConditionPathExists=/srv/sportlens/current/backend/scripts/seed_demo.py
+# No ConditionPathExists on purpose: a silent skip would hide a missing release. A missing
+# script must FAIL loudly so deploy.sh sees it.
 
 [Service]
 Type=oneshot
 User=sportlens-api
 Group=sportlens-api
 SupplementaryGroups=sportlens-app
-WorkingDirectory=/srv/sportlens/current/backend
+WorkingDirectory=/srv/sportlens/app/current/backend
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=DEMO_DATA_DIR=/srv/sportlens/data
-ExecStart=/srv/sportlens/current/venv/bin/python /srv/sportlens/current/backend/scripts/seed_demo.py --data-dir /srv/sportlens/data
+ExecStart=/srv/sportlens/app/current/venv/bin/python /srv/sportlens/app/current/backend/scripts/seed_demo.py --data-dir /srv/sportlens/data
 TimeoutStartSec=600
 
 NoNewPrivileges=yes
@@ -20,7 +21,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-ReadOnlyPaths=/srv/sportlens
+ReadOnlyPaths=/srv/sportlens/app
 ReadWritePaths=/srv/sportlens/data
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

@@ -47,6 +47,8 @@ done
 
 SB="$(mktemp -d "${TMPDIR:-/tmp}/sportlens-e2e.XXXXXX")"
 case "$SB" in */sportlens-e2e.*) ;; *) echo "unexpected temp dir $SB" >&2; exit 1 ;; esac
+# BASE mirrors /srv/sportlens/app; data/backup live beside it like /srv/sportlens/{data,backup}
+# on the VM, but the sandbox keeps everything under one temp dir.
 mkdir -p "$SB"/{pids,flags,fake,etc,base/data,base/backup,base/releases,base/src}
 
 cleanup() {
@@ -63,6 +65,7 @@ cleanup() {
 trap cleanup EXIT
 
 export SB
+export E2E_ORACLE="$ORACLE"
 export SPORTLENS_BASE="$SB/base"
 export SPORTLENS_APP_GROUP=
 export SPORTLENS_NODE_BIN
@@ -113,6 +116,10 @@ case "$verb $unit" in
     echo $! > "$SB/pids/web" ;;
   "start sportlens-demo-seed.service")
     "$BASE/current/venv/bin/python" "$BASE/current/backend/scripts/seed_demo.py" --data-dir "$BASE/data" >> "$SB/seed.log" 2>&1 ;;
+  "start sportlens-demo-backup.service")
+    # Real backup.sh, as the current user, against the sandbox data/backup dirs.
+    if [[ -f "$SB/flags/fail-backup" ]]; then echo "fake: backup forced to fail" >> "$SB/calls.log"; exit 1; fi
+    DEMO_DATA_DIR="$BASE/data" SPORTLENS_BACKUP_DIR="$BASE/backup" "$E2E_ORACLE/backup.sh" >> "$SB/backup.log" 2>&1 ;;
   "stop sportlens-demo-api.service") stop_unit api 8110 ;;
   "stop sportlens-demo-web.service") stop_unit web 3110 ;;
   status*) echo "fake systemctl status $unit" ;;
@@ -169,6 +176,7 @@ expect_fail "r1 tree is read-only" touch "$BASE/releases/$R1/backend/should-not-
 
 echo "== activate r1"
 check "activate r1 (seeds first)" "$DEPLOY" activate "$R1"
+expect_fail "first deploy takes no pre-activate backup" grep -q 'start sportlens-demo-backup.service' "$SB/calls.log"
 check "current -> r1" test "$(current_name)" = "$R1"
 check "healthcheck --local" "$ORACLE/healthcheck.sh" --local
 "$ORACLE/healthcheck.sh" --local || true
@@ -200,7 +208,14 @@ export SPORTLENS_HEALTH_TIMEOUT=25
 echo "== manual rollback"
 sleep 2
 R3="$(build_release)"
+touch "$SB/flags/fail-backup"
+expect_fail "activate aborts when the pre-activate backup fails" "$DEPLOY" activate "$R3"
+check "failed pre-activate backup left current -> r1" test "$(current_name)" = "$R1"
+rm -f "$SB/flags/fail-backup"
 check "activate r3" "$DEPLOY" activate "$R3"
+check "pre-activate backup ran on a later deploy" grep -q 'start sportlens-demo-backup.service' "$SB/calls.log"
+BK3="$(find "$BASE/backup" -mindepth 1 -maxdepth 1 -type d -name '2*' | sort | tail -n1)"
+check "backup dirs are 0750 and files 0640" test "$(stat -c %a "$BK3")" = 750 -a "$(stat -c %a "$BK3/SHA256SUMS")" = 640
 check "previous -> r1" test "$(basename "$(readlink "$BASE/previous")")" = "$R1"
 check "rollback" "$DEPLOY" rollback
 check "current -> r1 after rollback" test "$(current_name)" = "$R1"

@@ -2,10 +2,10 @@
 # started by deploy.sh activate (no release exists at bootstrap time).
 [Unit]
 Description=SportLens demo API (loopback 127.0.0.1:8110)
-Documentation=file:///srv/sportlens/current/backend/docs/oracle-demo/DEPLOYMENT_RUNBOOK.md
+Documentation=file:///srv/sportlens/app/current/backend/docs/oracle-demo/DEPLOYMENT_RUNBOOK.md
 After=network.target
 # Skip cleanly (instead of crash-looping) until the first release is activated.
-ConditionPathExists=/srv/sportlens/current/venv/bin/uvicorn
+ConditionPathExists=/srv/sportlens/app/current/venv/bin/uvicorn
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -15,14 +15,14 @@ User=sportlens-api
 Group=sportlens-api
 # Read access to the release tree (group sportlens-app); no write access to anything but data/.
 SupplementaryGroups=sportlens-app
-WorkingDirectory=/srv/sportlens/current/backend
+WorkingDirectory=/srv/sportlens/app/current/backend
 # Secrets/config (DEMO_CORS_ORIGINS, optional DEMO_OPERATOR_KEY) live outside the repo.
 EnvironmentFile=/etc/sportlens/api.env
 # Not secret, so it is in the unit. The app refuses a symlinked or unsafe data dir.
 Environment=DEMO_DATA_DIR=/srv/sportlens/data
 # The code tree is read-only: never try to write .pyc files there.
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/srv/sportlens/current/venv/bin/uvicorn demo_app:app --host 127.0.0.1 --port 8110 --workers 1 --no-server-header
+ExecStart=/srv/sportlens/app/current/venv/bin/uvicorn demo_app:app --host 127.0.0.1 --port 8110 --workers 1 --no-server-header
 Restart=on-failure
 RestartSec=3
 
@@ -33,7 +33,7 @@ ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
 # strict mounts everything read-only; `current` is a symlink so name its parent tree.
-ReadOnlyPaths=/srv/sportlens
+ReadOnlyPaths=/srv/sportlens/app
 ReadWritePaths=/srv/sportlens/data
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

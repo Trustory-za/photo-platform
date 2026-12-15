@@ -3,7 +3,7 @@
 [Unit]
 Description=SportLens demo web (loopback 127.0.0.1:3110)
 After=network.target sportlens-demo-api.service
-ConditionPathExists=/srv/sportlens/current/frontend/node_modules/next/dist/bin/next
+ConditionPathExists=/srv/sportlens/app/current/frontend/node_modules/next/dist/bin/next
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
@@ -12,7 +12,7 @@ Type=simple
 User=sportlens-web
 Group=sportlens-web
 SupplementaryGroups=sportlens-app
-WorkingDirectory=/srv/sportlens/current/frontend
+WorkingDirectory=/srv/sportlens/app/current/frontend
 # DEMO_API_URL, NODE_ENV, NEXT_TELEMETRY_DISABLED (+ DEMO_ALLOW_LOCAL=1 ONLY for tunnel tests).
 EnvironmentFile=/etc/sportlens/web.env
 Environment=NODE_OPTIONS=--max-old-space-size=1024
@@ -31,7 +31,7 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-ReadOnlyPaths=/srv/sportlens
+ReadOnlyPaths=/srv/sportlens/app
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
@@ -39,7 +39,8 @@ ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
 ProtectProc=invisible
-ProcSubset=pid
+# No ProcSubset=pid here: Node/libuv read /proc/cpuinfo and /proc/meminfo, which ProcSubset=pid
+# hides. Not verified on ARM64; if you re-add it, check journalctl for startup errors.
 LockPersonality=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

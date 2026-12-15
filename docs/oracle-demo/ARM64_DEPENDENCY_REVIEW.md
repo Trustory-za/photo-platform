@@ -13,6 +13,8 @@ For each package:
 
 Results below are what pip actually returned on this machine on 2026-12-14. Python 3.11 was tested for every package. For Pillow 13.0.0 only, the `cp312` aarch64 wheel was also downloaded (Ubuntu 24.04's default Python is 3.12); every other package on 3.12 is **UNVERIFIED**, and `pyftpdlib` (sdist only, imports `asyncore`, removed in Python 3.12) is a known risk on 3.12 (production FTP only, not the demo app). Wheels were downloaded only into a temp dir and were not installed or run on aarch64, so "wheel exists" does not mean "tested on ARM".
 
+> **HISTORICAL (2026-12-14, Python 3.11): superseded by ARM64_WHEEL_EVIDENCE.md for the locked Python 3.12 set.**
+
 | Package | Version | Result | Notes |
 |---|---|---|---|
 | fastapi | 0.136.3 | `py3-none-any` wheel | Pure Python. |

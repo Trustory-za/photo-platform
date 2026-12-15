@@ -70,3 +70,8 @@ The Pillow pin change should merge: it clears all 67 reported rows, needs no cod
 ## Independent review notes (2026-12-14)
 - Minor: Pillow `DecompressionBombError` is not caught in `_apply_watermark` (unchanged by the upgrade; the demo ingests no untrusted uploads). Handle before any real upload path.
 - Minor: a tracked junk file under frontend `app/` (name ending `.tsx"}`) broke Tailwind's glob detection; left in place; the `source(none)` workaround was verified not to drop classes.
+
+## Update 2026-12-15
+- The "transitive dependencies are unpinned" item (point 2 above) is **resolved** by the hash-pinned `requirements.lock` (starlette 1.10.0, anyio 4.16.0, urllib3 2.8.0, certifi 2026.11.20, plus build and dev locks). See `docs/oracle-demo/LOCKFILE_AUDIT.md` for the audit of the locks.
+- The old `./venv` (Python 3.11, unpinned transitives) described in this gate **must not be reused** for the deployment; releases build a fresh Python 3.12 venv from the locks (`deploy.sh build`).
+- Still open: aarch64 / Python 3.12 *execution* is unproven until the VM acceptance tests (runbook section 6) pass.

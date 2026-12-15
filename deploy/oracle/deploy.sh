@@ -7,7 +7,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---- configuration (env overrides exist for sandbox tests; defaults are the real VM) ----
-BASE="${SPORTLENS_BASE:-/srv/sportlens}"
+# /srv/sportlens itself is root-owned; the deploy account owns only this app subtree.
+BASE="${SPORTLENS_BASE:-/srv/sportlens/app}"
 NODE_BIN="${SPORTLENS_NODE_BIN:-/opt/node/bin}"
 # `-` (not `:-`): an explicitly EMPTY value means "do not chgrp" (tests run without the group).
 APP_GROUP="${SPORTLENS_APP_GROUP-sportlens-app}"
@@ -23,6 +24,9 @@ read -r -a JOURNALCTL_CMD <<<"$JOURNALCTL"
 API_UNIT="sportlens-demo-api.service"
 WEB_UNIT="sportlens-demo-web.service"
 SEED_UNIT="sportlens-demo-seed.service"
+BACKUP_UNIT="sportlens-demo-backup.service"
+NPM_REGISTRY="https://registry.npmjs.org/"
+PYPI_INDEX="https://pypi.org/simple"
 RELEASE_RE='^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}-[0-9a-f]{8}$'
 SHA_RE='^[0-9a-f]{40}$'
 
@@ -32,13 +36,14 @@ Usage: deploy.sh <command> [args]
 
 Commands:
   fetch <backend|frontend> <40-hex-sha> (--bundle FILE | --remote URL)
-        Import code into /srv/sportlens/src/<name>.git and verify the exact commit.
+        Import code into /srv/sportlens/app/src/<name>.git and verify the exact commit.
         Only full lowercase 40-hex SHAs are accepted (never branch names).
   build <backend-sha> <frontend-sha> (--api-url https://API_HOST | --tunnel-test)
         Build a new release dir under releases/. Exactly one mode flag is required.
         --tunnel-test builds an http loopback release that must never be public.
-  activate <release-name>   Switch `current`, seed if needed, restart, health-check;
-                            automatic rollback on failure.
+  activate <release-name>   Back up (if a release is already live), switch `current`, seed,
+                            restart, health-check; automatic rollback of the CODE on
+                            failure (data is never rolled back; see runbook section 7).
   seed                      Run the idempotent seed unit and show its result.
   rollback                  Switch `current` back to `previous`.
   list                      Show releases (marks current / previous).
@@ -47,7 +52,7 @@ Commands:
   -h, --help                This help.
 
 Environment overrides (for sandbox tests only; defaults are the real VM):
-  SPORTLENS_BASE (/srv/sportlens)  SPORTLENS_NODE_BIN (/opt/node/bin)
+  SPORTLENS_BASE (/srv/sportlens/app)  SPORTLENS_NODE_BIN (/opt/node/bin)
   SPORTLENS_APP_GROUP (sportlens-app; empty = skip chgrp)
   SPORTLENS_SYSTEMCTL ("sudo -n /usr/bin/systemctl")  SPORTLENS_JOURNALCTL
   SPORTLENS_PYTHON (/usr/bin/python3.12)  SPORTLENS_ETC (/etc/sportlens)
@@ -183,7 +188,8 @@ cmd_build() {
   [[ -f "$rel/frontend/package-lock.json" ]] || die "frontend commit has no package-lock.json"
 
   log "== python venv (hash-pinned)"
-  CLEAN_EXTRA=("PIP_DISABLE_PIP_VERSION_CHECK=1" "PIP_NO_INPUT=1" "PIP_CONFIG_FILE=/dev/null")
+  CLEAN_EXTRA=("PIP_DISABLE_PIP_VERSION_CHECK=1" "PIP_NO_INPUT=1" "PIP_CONFIG_FILE=/dev/null"
+    "PIP_INDEX_URL=$PYPI_INDEX")
   clean "$PYTHON" -m venv "$rel/venv"
   local vpy="$rel/venv/bin/python"
   # Build tooling first, wheels only. pyftpdlib is sdist-only and is built with
@@ -196,14 +202,44 @@ cmd_build() {
   clean "$vpy" -I -m compileall -q "$rel/backend" >/dev/null || warn "compileall reported problems (non-fatal)"
 
   log "== frontend build ($mode)"
-  CLEAN_EXTRA=("NEXT_TELEMETRY_DISABLED=1" "npm_config_audit=false" "npm_config_fund=false" "npm_config_update_notifier=false")
+  # Empty config files (not /dev/null: npm refuses the same path for user AND global config)
+  # so no ~/.npmrc, token, proxy or alternative registry can influence the build.
+  : > "$BUILD_TMP/npmrc-user"; : > "$BUILD_TMP/npmrc-global"
+  CLEAN_EXTRA=("NEXT_TELEMETRY_DISABLED=1" "npm_config_audit=false" "npm_config_fund=false"
+    "npm_config_update_notifier=false" "npm_config_userconfig=$BUILD_TMP/npmrc-user"
+    "npm_config_globalconfig=$BUILD_TMP/npmrc-global" "npm_config_registry=$NPM_REGISTRY")
   if [[ "$mode" == tunnel-test ]]; then
     CLEAN_EXTRA+=("NEXT_PUBLIC_DEMO_API_URL=http://127.0.0.1:8110" "DEMO_ALLOW_LOCAL=1")
   else
     CLEAN_EXTRA+=("NEXT_PUBLIC_DEMO_API_URL=$api_url")
   fi
-  # Plain `npm ci` (devDependencies are needed to build), then drop them for runtime.
-  (cd "$rel/frontend" && clean npm ci && clean npm run build && clean npm prune --omit=dev)
+  # Every locked tarball must come from the public npm registry (no git/http/other hosts).
+  "$PYTHON" -I - "$rel/frontend/package-lock.json" "$NPM_REGISTRY" <<'PY' \
+    || die "package-lock.json has a resolved URL outside $NPM_REGISTRY; refusing to build"
+import json, sys
+lock = json.load(open(sys.argv[1]))
+prefix = sys.argv[2]
+found = []
+def walk_deps(deps):
+    for name, d in (deps or {}).items():
+        if "resolved" in d:
+            found.append((name, d["resolved"]))
+        walk_deps(d.get("dependencies"))
+for name, d in lock.get("packages", {}).items():
+    if "resolved" in d:
+        found.append((name, d["resolved"]))
+walk_deps(lock.get("dependencies"))
+bad = [(n, u) for n, u in found if not u.startswith(prefix)]
+for n, u in bad:
+    print(f"non-registry resolved URL: {n or '(root)'} -> {u}", file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+  # --ignore-scripts: no dependency lifecycle script runs as the operator. Verified on the
+  # pinned frontend (0fb14e4b): the build and `next start` work without any `npm rebuild`
+  # (only dev-only unrs-resolver has an install script, and it is not needed). If a future
+  # dependency needs one, add an explicit `npm rebuild <pkg>` for exactly that package.
+  # `npm run build` is the project's own build script and does run.
+  (cd "$rel/frontend" && clean npm ci --ignore-scripts && clean npm run build && clean npm prune --omit=dev --ignore-scripts)
   [[ -f "$rel/frontend/node_modules/next/dist/bin/next" ]] || die "next binary missing after build"
   [[ -d "$rel/frontend/.next" ]] || die "frontend build produced no .next directory"
 
@@ -305,13 +341,25 @@ cmd_seed() {
   log "== seed"
   local rc=0
   sc start "$SEED_UNIT" || rc=$?
-  local out
-  out="$("${JOURNALCTL_CMD[@]}" -u "$SEED_UNIT" --no-pager -n 100 2>&1 || true)"
+  local out="" n=0
+  # The sudoers journalctl form is fixed (-u UNIT --no-pager -n 100), so the journal cannot be
+  # filtered by start time; instead require a clean unit exit AND >= 3 result lines. The journal
+  # can lag a moment behind the unit exit, so retry a few times.
+  for _ in 1 2 3 4 5; do
+    out="$("${JOURNALCTL_CMD[@]}" -u "$SEED_UNIT" --no-pager -n 100 2>&1 || true)"
+    n="$(grep -Ec 'created=[0-9]+ existing=[0-9]+' <<<"$out" || true)"
+    if ((n >= 3 || rc != 0)); then break; fi
+    sleep 1
+  done
   # The newest run is the last 3 tenant lines of the journal tail.
   grep -E 'created=[0-9]+ existing=[0-9]+' <<<"$out" | tail -n 3 || true
   if ((rc != 0)); then
     printf '%s\n' "$out" | tail -n 20 >&2
     die "seed unit failed (exit $rc)"
+  fi
+  if ((n < 3)); then
+    printf '%s\n' "$out" | tail -n 20 >&2
+    die "seed unit exited 0 but the journal shows only $n 'created=N existing=M' lines (expected 3 tenants)"
   fi
   log "OK seed finished"
 }
@@ -330,13 +378,20 @@ cmd_activate() {
   [[ -L "$BASE/previous" ]] && old_prev="$(readlink "$BASE/previous")"
   if [[ "$old_cur" == "$rel" ]]; then log "release $name is already current; re-running restart + health"; fi
 
+  # Data is never rolled back by this script. If a release is already live (not the first
+  # deploy), take a backup FIRST and abort without touching anything if it fails.
+  if [[ -n "$old_cur" ]]; then
+    log "== pre-activate backup"
+    sc start "$BACKUP_UNIT" || die "pre-activate backup failed; nothing was switched or restarted"
+  fi
+
   log "== switch current -> $name"
   if [[ -n "$old_cur" && "$old_cur" != "$rel" ]]; then switch_link "$BASE/previous" "$old_cur"; fi
   switch_link "$BASE/current" "$rel"
 
   local failed=""
   # Always seed: it is idempotent (SHA-256 dedup, created=0 on re-run) and sportlens-deploy
-  # cannot read the 0750 data dir to decide whether seeding is needed.
+  # does not read the 0750 data dir directly to decide whether seeding is needed.
   # Subshell: `die` inside cmd_seed must not skip the rollback below.
   (cmd_seed) || failed="seed"
   if [[ -z "$failed" ]]; then
@@ -353,7 +408,7 @@ cmd_activate() {
     return 0
   fi
 
-  printf '\n!!!!!!!! ACTIVATION FAILED at step: %s -- rolling back !!!!!!!!\n' "$failed" >&2
+  printf '\n!!!!!!!! ACTIVATION FAILED at step: %s -- rolling back the CODE (data is NOT rolled back) !!!!!!!!\n' "$failed" >&2
   restore_state "$old_cur" "$old_prev"
   if [[ -n "$old_cur" ]]; then
     if restart_services && wait_healthy; then
